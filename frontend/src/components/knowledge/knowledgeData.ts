@@ -278,11 +278,11 @@ const rawTopics: Omit<TopicEntry, 'searchableText' | 'readingTime'>[] = [
       },
       {
         heading: '默认管线与扩展模块',
-        plainText: '编译默认配置包含 29 个条目：content_scan、html_scan、html_pixel_art、attach_scan、attach_content、attach_qr_scan、attach_hash、mime_scan、header_scan、link_scan、link_reputation、link_content、landing_page_scan、url_sandbox_scan、process_sandbox_scan、anomaly_detect、aitm_detect、rmm_detect、prompt_injection_scan、toad_detect、semantic_scan、domain_verify、identity_anomaly、transaction_correlation、av_eml_scan、av_attach_scan、sandbox_scan、yara_scan 与 verdict。QR、落地页、AITM 和沙箱模块已在默认配置中；部分模块受依赖条件、外部服务或显式 opt-in 门控，因此“有配置项”不代表每封邮件都会执行。verdict 是最终汇总阶段，不是独立检测模块。',
+        plainText: '编译默认配置包含 28 个条目：content_scan、html_scan、html_pixel_art、attach_scan、attach_content、attach_qr_scan、attach_hash、mime_scan、header_scan、link_scan、link_reputation、link_content、landing_page_scan、url_sandbox_scan、process_sandbox_scan、anomaly_detect、aitm_detect、rmm_detect、prompt_injection_scan、semantic_scan、domain_verify、identity_anomaly、transaction_correlation、av_eml_scan、av_attach_scan、sandbox_scan、yara_scan 与 verdict。QR、落地页、AITM 和沙箱模块已在默认配置中；部分模块受依赖条件、外部服务或显式 opt-in 门控，因此“有配置项”不代表每封邮件都会执行。verdict 是最终汇总阶段，不是独立检测模块。',
       },
       {
         heading: '管线编排器：事件驱动的 DAG 调度',
-        plainText: '完整异步管线根据模块元数据中的 depends_on 和配置中的 ConditionConfig 构建 DAG，并用拓扑排序检查是否存在循环依赖。运行时采用事件驱动调度：所有根节点立即并发启动；节点完成后，其后继节点只要所有依赖都已完成，就会立即启动，不等待其他节点或整层结束。条件中的 depends_module 用于建立依赖，并指定 min_threat_level 检查的模块；若硬依赖因禁用而没有结果，节点会跳过并标记检查不完整。MTA inline 中，检测模块若依赖被延后的模块也会跳过并标记不完整；最终 verdict 只等待已选入 inline 管线的依赖。阻断判定的模块执行失败/超时或必需依赖不可用时，MTA 返回临时失败（默认 451；启用 fail-open 时可能继续转发，且仍执行出站 DLP 处置）。遇到依赖缺失且没有仍在超时中的 inline 模块时，系统会先把 inline 判定结果交给 MTA 处理流程，再启动完整管线记录诊断；后续结果只用于审计和界面展示，不改变处理流程根据 inline 判定选择的投递动作。判定已完成但 Safe/Low 结果带有覆盖不完整标记时，会转入隔离。link_reputation 的外部情报失败属于非阻断可用性问题，不会单独阻止放行。重复或未知启用模块 ID、依赖环，以及未绑定 depends_module 的 min_threat_level 都会被配置接口拒绝，避免判断受并发完成顺序影响。should_run 与 ConditionConfig 也可跳过当前消息不适用的模块；每个执行中的模块有独立超时，失败或超时会记录占位结果和状态。MTA inline 判定另有受限模块集合与优先级，不等同于完整异步管线。',
+        plainText: '检测链根据模块依赖与配置构建 DAG，节点在依赖完成后并发运行。MTA 在 SMTP 时限内等待完整的已配置检测链并保存判定。缺少必检结果、执行失败或超时会返回 451。与当前邮件无关的模块可按适用条件跳过。覆盖不足的邮件进入隔离待复查。',
       },
       {
         heading: '从评分到三元组：模块输出转换',
@@ -472,7 +472,7 @@ const rawTopics: Omit<TopicEntry, 'searchableText' | 'readingTime'>[] = [
       },
       {
         heading: 'MTA 代理模式',
-        plainText: 'MTA 代理模式把 Vigilyx 直接放在 SMTP 中继链路上。客户端或上游 MTA 先把邮件投递给 vigilyx-mta，再由其完成 SMTP 会话 解析 MIME 调用内嵌安全引擎 并依据判定结果接受 转发 隔离或拒绝。它支持 TLS 终结 内联超时控制 以及 fail-open 或 fail-closed 策略，是实时阻断能力的基础。',
+        plainText: 'Vigilyx 接收 SMTP 邮件并解析 MIME。内嵌引擎完成检查并保存判定后，代理依据风险和覆盖范围转发、隔离或拒收。必检项不可用或超时时暂缓投递。',
       },
       {
         heading: '如何选择',
@@ -518,7 +518,7 @@ const rawTopics: Omit<TopicEntry, 'searchableText' | 'readingTime'>[] = [
     sections: [
       {
         heading: '何时进入隔离区',
-        plainText: 'MTA 代理模式下，内联引擎会在 DATA 完成或 BDAT LAST 后对邮件执行快速判定。默认情况下，检查完整的 Safe 和 Low 邮件进入下游中继；判定已完成但覆盖不完整时，原本可接受的结果会转入隔离。阻断判定的模块失败/超时或必需依赖不可用时则返回临时失败（默认 451）；启用 fail-open 后可能继续尝试中继。Medium 和 High 写入 quarantine 表并向发件方返回成功，Critical 则直接拒绝。出站 DLP 会扫描邮件并记录审计；只有投递计划原本要中继（包括 fail-open 中继）时，才执行 allow_and_alert、quarantine 或 block 处置。allow_and_alert 继续中继，quarantine 隔离，block 拒绝；威胁判定已隔离或拒绝的邮件不会再被 DLP 处置改变投递结果。这样既保留实时处置能力，也能给分析师留下复核空间。',
+        plainText: 'DATA 或 BDAT LAST 完成后，MTA 执行完整的已配置检测链。覆盖完整的 Safe/Low 邮件可以转发。覆盖不足的邮件以及 Medium 和 High 邮件写入隔离区，写入成功后返回 250。Critical 返回 550。必检项执行失败或超时返回 451。出站 DLP 对待转发邮件执行告警、隔离或阻断，覆盖不足时进入隔离。释放前必须重新完成对保存 EML 的检查。',
       },
       {
         heading: '隔离区保存了什么',

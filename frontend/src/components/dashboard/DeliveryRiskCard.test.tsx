@@ -174,4 +174,59 @@ describe('DeliveryRiskCard drill-down', () => {
     expect(screen.queryByRole('button', { name: /判定不同/ })).not.toBeInTheDocument()
   })
 
+  it('displays terminal_rcpt_rejected as gateway-passed and propagates window filter', async () => {
+    mockedApiFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({
+        success: true,
+        data: {
+          items: [{
+            chain_id: 'chain-rcpt-550',
+            session_id: '22222222-2222-4222-8222-222222222222',
+            hop_index: 0,
+            server_ip: '192.0.2.41',
+            observed_at: '2026-08-21T04:30:00Z',
+            threat_level: 'high',
+            action_evidence: 'terminal_rcpt_rejected',
+            message_id: '<rcpt550@example.test>',
+            mail_from: 'phish@attacker.example',
+            rcpt_to: ['nonexistent@example.test'],
+            subject: '测试收件人不存在钓鱼',
+          }],
+          total: 4,
+          limit: 30,
+          offset: 0,
+          snapshot_at: stats.delivery_stats_as_of,
+          scope: '7d',
+          kind: 'vigilyx_only',
+          server_ip: '192.0.2.41',
+        },
+        error: null,
+      }),
+    } as unknown as Response)
+
+    const onWindowChange = vi.fn()
+    render(
+      <MemoryRouter>
+        <DeliveryRiskCard
+          secStats={{ ...stats, delivery_stats_scope: '7d' }}
+          unavailable={false}
+          selectedWindow="7d"
+          onWindowChange={onWindowChange}
+        />
+      </MemoryRouter>,
+    )
+
+    const selector = screen.getByRole('combobox', { name: '统计时间窗' })
+    fireEvent.change(selector, { target: { value: '30d' } })
+    expect(onWindowChange).toHaveBeenCalledWith('30d')
+
+    fireEvent.click(screen.getByRole('button', { name: /节点放行 · Vigilyx 判风险/ }))
+    const dialog = await screen.findByRole('dialog', { name: '节点放行 · Vigilyx 判风险' })
+    expect(within(dialog).getByText('上游已放行（终端收件人不存在）')).toBeVisible()
+    expect(within(dialog).getAllByText('结果不一致')).toHaveLength(2)
+    expect(String(mockedApiFetch.mock.calls[0]?.[0])).toContain('window=7d')
+  })
+
 })

@@ -12,10 +12,9 @@ use crate::context::SecurityContext;
 use crate::error::EngineError;
 use crate::module::{Evidence, ModuleMetadata, ModuleResult, Pillar, SecurityModule, ThreatLevel};
 
-/// All module IDs that must complete before verdict runs
+/// Detectors whose results contribute to the composite verdict.
 ///
-/// Keep this list aligned with the compiled pipeline defaults. Optional
-/// external scanners are excluded so their absence does not suppress verdict.
+/// The orchestrator adds an edge for each detector present in the active graph.
 pub const ALL_PREREQUISITE_IDS: &[&str] = &[
     "content_scan",
     "html_scan",
@@ -36,11 +35,14 @@ pub const ALL_PREREQUISITE_IDS: &[&str] = &[
     "aitm_detect",
     "rmm_detect",
     "prompt_injection_scan",
-    "toad_detect",
     "semantic_scan",
     "domain_verify",
+    "domain_impersonation",
     "identity_anomaly",
     "transaction_correlation",
+    "av_eml_scan",
+    "av_attach_scan",
+    "sandbox_scan",
     "yara_scan",
 ];
 
@@ -83,9 +85,6 @@ impl SecurityModule for VerdictModule {
     async fn analyze(&self, ctx: &SecurityContext) -> Result<ModuleResult, EngineError> {
         let start = Instant::now();
 
-        // Read all prior results from context
-        let all_results = ctx.module_results().await;
-
         let mut evidence = Vec::new();
         let mut categories = Vec::new();
         let mut max_threat = ThreatLevel::Safe;
@@ -93,14 +92,14 @@ impl SecurityModule for VerdictModule {
         let mut total_modules = 0u32;
         let mut pillar_summary: Vec<serde_json::Value> = Vec::new();
 
-        for (module_id, result) in &all_results {
+        ctx.visit_module_results(|module_id, result| {
             if module_id == "verdict" {
-                continue;
+                return;
             }
             total_modules += 1;
 
             if result.threat_level > ThreatLevel::Safe {
-                flagged_modules.push(module_id.clone());
+                flagged_modules.push(module_id.to_owned());
                 if result.threat_level > max_threat {
                     max_threat = result.threat_level;
                 }
@@ -128,7 +127,7 @@ impl SecurityModule for VerdictModule {
                 "confidence": result.confidence,
                 "duration_ms": result.duration_ms,
             }));
-        }
+        });
 
         categories.sort();
         categories.dedup();

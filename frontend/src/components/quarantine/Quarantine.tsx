@@ -15,7 +15,10 @@ interface QuarantineEntry {
   subject: string | null
   threat_level: string
   reason: string | null
+  delivery_custody?: boolean
+  recipient_hold_reason?: string | null
   status: string
+  reconciliation_attempt?: string
   created_at: string
   released_at: string | null
   released_by: string | null
@@ -26,6 +29,7 @@ interface QuarantineEntry {
 interface QuarantineStats {
   quarantined: number
   releasing: number
+  release_uncertain?: number
   released: number
   total: number
 }
@@ -42,7 +46,11 @@ interface QuarantinePreview {
   parse_warning: string | null
 }
 
-type PendingAction = { id: string; kind: 'release' | 'delete' } | null
+function hasDeliveryCustody(entry: QuarantineEntry) {
+  return entry.delivery_custody === true || entry.recipient_hold_reason != null
+}
+
+type PendingAction = { id: string; kind: 'release' | 'delete' | 'reconcile' } | null
 
 async function getApiError(response: Response, fallback: string): Promise<string> {
   try {
@@ -73,6 +81,9 @@ export default function Quarantine() {
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [pendingAction, setPendingAction] = useState<PendingAction>(null)
+  const [confirmation, setConfirmation] = useState<{
+    id: string; attempt: string; outcome: string; evidence: string
+  } | null>(null)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [previewCache, setPreviewById] = useState<Record<string, QuarantinePreview>>({})
   const [previewCacheKey, setPreviewCacheKey] = useState('')
@@ -84,6 +95,8 @@ export default function Quarantine() {
   const pendingCount = (stats?.quarantined ?? 0) + (stats?.releasing ?? 0)
   const expandedEntry = expandedId ? entries.find(entry => entry.id === expandedId) : undefined
   const privacyAccess = usePrivacyAccess(expandedEntry ? { resource_type: 'session', resource_id: expandedEntry.session_id } : null)
+  const currentUser = privacyAccess.context?.current_user
+  const canReconcile = currentUser?.role_id === 'role-admin' && currentUser.permissions.includes('platform.manage')
   const privacyPolicy = usePrivacyPolicy()
   const previewHeaders = privacyAccess.leaseHeaders('body')
     ?? privacyAccess.leaseHeaders('html')
@@ -224,7 +237,7 @@ export default function Quarantine() {
     if (!confirm(t('quarantine.confirmRelease', {
       subject: entry.subject || t('quarantine.noSubject'),
       sender: entry.mail_from || '<>',
-      reason: entry.reason || t('quarantine.reasonUnavailable'),
+      reason: entry.recipient_hold_reason || entry.reason || t('quarantine.reasonUnavailable'),
     }))) return
     setActionError(null)
     setPendingAction({ id: entry.id, kind: 'release' })
@@ -235,11 +248,36 @@ export default function Quarantine() {
         // The API derives the operator from the authenticated session.
         body: JSON.stringify({}),
       })
-      if (!res.ok) throw new Error(await getApiError(res, t('quarantine.releaseFailed')))
+      if (!res.ok) {
+        const message = await getApiError(res, t('quarantine.releaseFailed'))
+        if (res.status === 409) await fetchData()
+        throw new Error(message)
+      }
       await fetchData()
     } catch (e) {
       console.error('Release failed:', e)
       setActionError(e instanceof Error && e.message ? e.message : t('quarantine.releaseFailed'))
+    } finally {
+      setPendingAction(null)
+    }
+  }
+
+  const handleReconcile = async (entry: QuarantineEntry) => {
+    if (pendingAction || !canReconcile || !confirmation || confirmation.id !== entry.id
+      || confirmation.attempt !== entry.reconciliation_attempt || !confirmation.outcome || !confirmation.evidence.trim()) return
+    setPendingAction({ id: entry.id, kind: 'reconcile' })
+    setActionError(null)
+    try {
+      const res = await apiFetch(`/api/security/quarantine/${entry.id}/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attempt: confirmation.attempt, outcome: confirmation.outcome, evidence: confirmation.evidence.trim() }),
+      })
+      if (!res.ok) throw new Error(await getApiError(res, t('quarantine.reconcileFailed')))
+      setConfirmation(null)
+      await fetchData()
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : t('quarantine.reconcileFailed'))
     } finally {
       setPendingAction(null)
     }
@@ -322,6 +360,7 @@ export default function Quarantine() {
           {[
             { label: t('quarantine.pending'), value: pendingCount, color: 'var(--accent-yellow)' },
             { label: t('quarantine.releasing'), value: stats.releasing ?? 0, color: 'var(--accent-orange, #f97316)' },
+            { label: t('quarantine.statusReleaseUncertain'), value: stats.release_uncertain ?? 0, color: 'var(--accent-orange, #f97316)' },
             { label: t('quarantine.released'), value: stats.released, color: 'var(--accent-emerald)' },
             { label: t('quarantine.total'), value: stats.total, color: 'var(--text-secondary)' },
           ].map(s => (
@@ -338,7 +377,15 @@ export default function Quarantine() {
 
       {/* Filters */}
       <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        {['quarantined', 'releasing', 'release_blocked', 'released', ''].map(s => (
+        {[
+          ['quarantined', 'quarantine.pending'],
+          ['recipient_hold', 'quarantine.recipientHold'],
+          ['releasing', 'quarantine.releasing'],
+          ['release_blocked', 'quarantine.statusReleaseBlocked'],
+          ['release_uncertain', 'quarantine.statusReleaseUncertain'],
+          ['released', 'quarantine.released'],
+          ['', 'quarantine.all'],
+        ].map(([s, label]) => (
           <button
             key={s || 'all'}
             onClick={() => { setStatusFilter(s); setPage(0) }}
@@ -349,15 +396,7 @@ export default function Quarantine() {
               color: statusFilter === s ? '#fff' : 'var(--text-primary)',
             }}
           >
-            {s === 'quarantined'
-              ? t('quarantine.pending')
-              : s === 'releasing'
-                ? t('quarantine.releasing')
-                : s === 'release_blocked'
-                  ? t('quarantine.statusReleaseBlocked')
-                  : s === 'released'
-                    ? t('quarantine.released')
-                    : t('quarantine.all')}
+            {t(label)}
           </button>
         ))}
       </div>
@@ -407,6 +446,9 @@ export default function Quarantine() {
                       <strong>{t('quarantine.reason')}:</strong>{' '}
                       {entry.reason || t('quarantine.reasonUnavailable')}
                     </div>
+                    {entry.recipient_hold_reason != null && entry.recipient_hold_reason !== entry.reason && (
+                      <div style={{ fontSize: 11, whiteSpace: 'normal' }}>{entry.recipient_hold_reason}</div>
+                    )}
                     <button
                       type="button"
                       onClick={() => { void handlePreview(entry) }}
@@ -439,7 +481,7 @@ export default function Quarantine() {
                           ? 'var(--accent-emerald)'
                           : entry.status === 'release_blocked'
                             ? 'var(--accent-red, #ef4444)'
-                            : entry.status === 'releasing'
+                            : entry.status === 'releasing' || entry.status === 'release_uncertain'
                               ? 'var(--accent-orange, #f97316)'
                               : 'var(--accent-yellow)'
                       const statusLabel =
@@ -447,29 +489,37 @@ export default function Quarantine() {
                           ? t('quarantine.statusReleased')
                           : entry.status === 'release_blocked'
                             ? t('quarantine.statusReleaseBlocked')
-                            : entry.status === 'releasing'
-                              ? t('quarantine.statusReleasing')
-                              : t('quarantine.statusQuarantined')
+                            : entry.status === 'release_uncertain'
+                              ? t('quarantine.statusReleaseUncertain')
+                              : entry.status === 'releasing'
+                                ? t('quarantine.statusReleasing')
+                                : entry.recipient_hold_reason != null ? t('quarantine.recipientHold')
+                                  : hasDeliveryCustody(entry) ? t('quarantine.awaitingDelivery') : t('quarantine.statusQuarantined')
+                      const statusHint = entry.status === 'release_blocked'
+                        ? t(hasDeliveryCustody(entry) ? 'quarantine.custodyBlockedHint' : 'quarantine.releaseBlockedHint')
+                        : entry.status === 'release_uncertain'
+                          ? t('quarantine.releaseUncertainHint')
+                          : undefined
 
                       return (
-                        <span
-                          style={{ fontSize: 11, fontWeight: 500, color: statusColor }}
-                          title={entry.status === 'release_blocked'
-                            ? t('quarantine.releaseBlockedHint')
-                            : undefined}
-                        >
-                          {statusLabel}
-                        </span>
+                        <>
+                          <span
+                            style={{ fontSize: 11, fontWeight: 500, color: statusColor }}
+                            title={statusHint}
+                          >
+                            {statusLabel}
+                          </span>
+                          {statusHint && (
+                            <div style={{
+                              marginTop: 4, fontSize: 11, lineHeight: 1.4,
+                              color: 'var(--text-secondary)', whiteSpace: 'normal', maxWidth: 220,
+                            }}>
+                              {statusHint}
+                            </div>
+                          )}
+                        </>
                       )
                     })()}
-                    {entry.status === 'release_blocked' && (
-                      <div style={{
-                        marginTop: 4, fontSize: 11, lineHeight: 1.4,
-                        color: 'var(--text-secondary)', whiteSpace: 'normal', maxWidth: 220,
-                      }}>
-                        {t('quarantine.releaseBlockedHint')}
-                      </div>
-                    )}
                     {entry.released_by && (
                       <span style={{ fontSize: 11, color: 'var(--text-secondary)', marginLeft: 4 }}>
                         ({entry.released_by})
@@ -477,7 +527,7 @@ export default function Quarantine() {
                     )}
                   </td>
                   <td style={{ padding: '8px 12px', whiteSpace: 'nowrap' }}>
-                    {entry.status === 'quarantined' && (
+                    {(entry.status === 'quarantined' || (entry.status === 'release_blocked' && hasDeliveryCustody(entry))) && (
                       <>
                         <button
                           onClick={() => handleRelease(entry)}
@@ -494,7 +544,7 @@ export default function Quarantine() {
                             ? t('quarantine.releasingAction')
                             : t('quarantine.release')}
                         </button>
-                        <button
+                        {!hasDeliveryCustody(entry) && <button
                           onClick={() => handleDelete(entry)}
                           disabled={pendingAction !== null}
                           aria-busy={pendingAction?.id === entry.id && pendingAction.kind === 'delete'}
@@ -507,10 +557,35 @@ export default function Quarantine() {
                           {pendingAction?.id === entry.id && pendingAction.kind === 'delete'
                             ? t('quarantine.deletingAction')
                             : t('quarantine.delete')}
-                        </button>
+                        </button>}
                       </>
                     )}
-                    {entry.status === 'release_blocked' && (
+                    {entry.status === 'release_uncertain' && canReconcile && entry.reconciliation_attempt && (
+                      confirmation?.id === entry.id && confirmation.attempt === entry.reconciliation_attempt ? (
+                        <form style={{ display: 'grid', gap: 6, minWidth: 210, whiteSpace: 'normal' }}
+                          onSubmit={event => { event.preventDefault(); void handleReconcile(entry) }}>
+                          <select aria-label={t('quarantine.downstreamResult')} value={confirmation.outcome}
+                            onChange={event => setConfirmation({ ...confirmation, outcome: event.target.value })}>
+                            <option value="">{t('quarantine.downstreamResult')}</option>
+                            <option value="delivered">{t('quarantine.confirmedDelivered')}</option>
+                            <option value="not_delivered">{t('quarantine.confirmedNotDelivered')}</option>
+                          </select>
+                          <input aria-label={t('quarantine.downstreamReference')} placeholder={t('quarantine.downstreamReference')}
+                            value={confirmation.evidence} maxLength={512} onChange={event => setConfirmation({ ...confirmation, evidence: event.target.value })} />
+                          <button type="submit" disabled={pendingAction !== null || !confirmation.outcome || !confirmation.evidence.trim()}>
+                            {t('quarantine.saveConfirmation')}
+                          </button>
+                          <button type="button" disabled={pendingAction !== null} onClick={() => setConfirmation(null)}>
+                            {t('common.cancel')}
+                          </button>
+                        </form>
+                      ) : (
+                        <button type="button" disabled={pendingAction !== null} onClick={() => {
+                          setConfirmation({ id: entry.id, attempt: entry.reconciliation_attempt!, outcome: '', evidence: '' })
+                        }}>{t('quarantine.reconcile')}</button>
+                      )
+                    )}
+                    {entry.status === 'release_blocked' && !hasDeliveryCustody(entry) && (
                       <button
                         onClick={() => handleDelete(entry)}
                         disabled={pendingAction !== null}

@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import type { PrivacyResourceRef, PrivacyScope } from '../../types'
 import { usePrivacyAccess } from '../../hooks/usePrivacyAccess'
 
-const EMAIL_SCOPES: PrivacyScope[] = ['body', 'html', 'headers', 'verdict', 'attachment_download', 'eml_download']
+const EMAIL_SCOPES: PrivacyScope[] = ['body', 'html', 'headers', 'verdict']
 const HTTP_SCOPES: PrivacyScope[] = ['http_body']
 
 function scopeOptions(resource: PrivacyResourceRef): PrivacyScope[] {
@@ -13,8 +13,8 @@ function scopeOptions(resource: PrivacyResourceRef): PrivacyScope[] {
   return EMAIL_SCOPES
 }
 
-function remainingSeconds(expiresAt: string): number {
-  return Math.max(0, Math.ceil((Date.parse(expiresAt) - Date.now()) / 1000))
+function remainingSeconds(expiresAt: string, now: number): number {
+  return Math.max(0, Math.ceil((Date.parse(expiresAt) - now) / 1000))
 }
 
 function formatRemaining(seconds: number): string {
@@ -47,7 +47,7 @@ export function PrivacyAccessPanel({ resource, defaultScopes, onLeaseReady }: {
 
   const latestRequest = access.requests[0]
   const activeLease = access.lease
-  const secondsLeft = activeLease ? remainingSeconds(activeLease.expires_at) : 0
+  const secondsLeft = activeLease ? remainingSeconds(activeLease.expires_at, clock) : 0
   const canRequest = access.isAdmin && purpose.trim().length >= 4 && adminKey.length >= 12 && scopes.length > 0 && !submitting
 
   const toggleScope = (scope: PrivacyScope) => {
@@ -84,9 +84,6 @@ export function PrivacyAccessPanel({ resource, defaultScopes, onLeaseReady }: {
       setActionError(t('privacy.leaseFailed'))
     }
   }
-
-  // Keep the visible countdown fresh even when the API is quiet.
-  void clock
 
   return (
     <section className="privacy-access-panel" aria-labelledby="privacy-access-panel-title">

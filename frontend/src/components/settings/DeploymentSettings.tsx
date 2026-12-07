@@ -2,9 +2,73 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { apiFetch } from '../../utils/api'
 import { EVENTS } from '../../utils/events'
-import { getSensitiveSetting, setSensitiveSetting } from '../../utils/sensitiveStorage'
 
 type DeployMode = 'mirror' | 'mta'
+
+const initialMtaSettings = {
+  mta_downstream_host: '',
+  mta_downstream_port: '25',
+  mta_outbound_host: '',
+  mta_outbound_port: '25',
+  mta_outbound_starttls: true,
+  mta_inline_timeout_secs: '8',
+  mta_local_domains: '',
+  mta_trusted_upstream_cidrs: '',
+  mta_starttls: true,
+  mta_hostname: 'vigilyx-mta',
+  mta_max_connections: '100',
+  mta_max_recipients: '50',
+  mta_dlp_enabled: true,
+}
+
+type MtaSettings = typeof initialMtaSettings
+type MtaField = keyof MtaSettings
+type MtaDraft = Partial<MtaSettings>
+type MtaPatch = Partial<Record<MtaField, string | number | boolean>>
+type SaveState = { status: 'dirty' | 'saving' | 'saved' | 'invalid' | 'error' | 'loadError'; message?: string }
+
+const mtaFields = Object.keys(initialMtaSettings) as MtaField[]
+const numericBounds: Partial<Record<MtaField, readonly [number, number]>> = {
+  mta_downstream_port: [1, 65535],
+  mta_outbound_port: [1, 65535],
+  mta_inline_timeout_secs: [1, 60],
+  mta_max_connections: [1, 1000],
+  mta_max_recipients: [1, 10000],
+}
+
+function makeMtaPatch(draft: MtaDraft): MtaPatch | null {
+  const patch: MtaPatch = {}
+  for (const field of mtaFields) {
+    const value = draft[field]
+    if (value === undefined) continue
+    const bounds = numericBounds[field]
+    if (bounds) {
+      const parsed = value === '' ? NaN : Number(value)
+      if (!Number.isInteger(parsed) || parsed < bounds[0] || parsed > bounds[1]) return null
+      patch[field] = parsed
+    } else {
+      patch[field] = typeof value === 'string' ? value.trim() : value
+    }
+  }
+  return patch
+}
+
+function readMtaFields(
+  previous: MtaSettings,
+  config: Record<string, unknown>,
+  fields: MtaField[],
+): MtaSettings {
+  let settings = previous
+  for (const field of fields) {
+    const value = config[field]
+    if (typeof previous[field] === 'boolean') {
+      if (typeof value === 'boolean') settings = { ...settings, [field]: value }
+    } else if (typeof value === 'string' || typeof value === 'number') {
+      settings = { ...settings, [field]: String(value) }
+    }
+  }
+  return settings
+}
 
 export default function DeploymentSettings() {
   const { t } = useTranslation()
@@ -12,47 +76,81 @@ export default function DeploymentSettings() {
     () => (localStorage.getItem('vigilyx-deploy-mode') as DeployMode) || 'mirror'
   )
   const [deploySaving, setDeploySaving] = useState(false)
-  const [deploySaved, setDeploySaved] = useState(false)
-  const [mtaDownstreamHost, setMtaDownstreamHost] = useState(
-    () => getSensitiveSetting('vigilyx-mta-downstream-host') || ''
-  )
-  const [mtaDownstreamPort, setMtaDownstreamPort] = useState(
-    () => getSensitiveSetting('vigilyx-mta-downstream-port') || '25'
-  )
-  const [mtaOutboundHost, setMtaOutboundHost] = useState(
-    () => getSensitiveSetting('vigilyx-mta-outbound-host') || ''
-  )
-  const [mtaOutboundPort, setMtaOutboundPort] = useState(
-    () => getSensitiveSetting('vigilyx-mta-outbound-port') || '587'
-  )
-  const [mtaOutboundStarttls, setMtaOutboundStarttls] = useState(true)
-  const [mtaOutboundSettingsTouched, setMtaOutboundSettingsTouched] = useState(false)
-  const [mtaTimeout, setMtaTimeout] = useState(
-    () => localStorage.getItem('vigilyx-mta-timeout') || '8'
-  )
-  const [deployModeSource, setDeployModeSource] = useState<string>('default')
   const [deployModeLocked, setDeployModeLocked] = useState(false)
-  const [mtaLocalDomains, setMtaLocalDomains] = useState(() => getSensitiveSetting('vigilyx-mta-local-domains') || '')
-  const [mtaTrustedUpstreamCidrs, setMtaTrustedUpstreamCidrs] = useState(() => getSensitiveSetting('vigilyx-mta-trusted-upstream-cidrs') || '')
-  const [mtaStarttls, setMtaStarttls] = useState(() => localStorage.getItem('vigilyx-mta-starttls') !== 'false')
-  const [mtaFailOpen, setMtaFailOpen] = useState(false)
-  const [mtaHostname, setMtaHostname] = useState(() => getSensitiveSetting('vigilyx-mta-hostname') || 'vigilyx-mta')
-  const [mtaMaxConn, setMtaMaxConn] = useState(() => localStorage.getItem('vigilyx-mta-max-conn') || '100')
-  const [mtaMaxRecipients, setMtaMaxRecipients] = useState(() => localStorage.getItem('vigilyx-mta-max-recipients') || '50')
-  const [mtaDlpEnabled, setMtaDlpEnabled] = useState(() => localStorage.getItem('vigilyx-mta-dlp-enabled') !== 'false')
-  const [mtaDlpAction, setMtaDlpAction] = useState(() => localStorage.getItem('vigilyx-mta-dlp-action') || 'quarantine')
+  const [mtaSettings, setMtaSettings] = useState(initialMtaSettings)
+  const [configLoaded, setConfigLoaded] = useState(false)
+  const [mtaSaveState, setMtaSaveState] = useState<SaveState | null>(null)
 
   // Detected services status
   const [detectedServices, setDetectedServices] = useState<{ sniffer_online: boolean; mta_online: boolean }>({ sniffer_online: false, mta_online: false })
   // MTA inline verdict distribution (from /api/system/status)
-  const [mtaMetrics, setMtaMetrics] = useState<{ accepted: number; quarantined: number; rejected: number; timeout_failopen: number } | null>(null)
+  const [mtaMetrics, setMtaMetrics] = useState<{ accepted: number; quarantined: number; rejected: number } | null>(null)
   const deployModeInitDone = useRef(false)
 
   // Mode-switch notice
   const [switchMsg, setSwitchMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const deployAutoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const deployInitLoaded = useRef(false)
-  const deploySkipNextAutoSave = useRef(false)
+  const mtaPending = useRef<MtaDraft>({})
+  const mtaSaving = useRef(false)
+
+  const saveMtaConfig = useCallback(async function savePendingConfig() {
+    if (mtaSaving.current || Object.keys(mtaPending.current).length === 0) return
+    const submitted = mtaPending.current
+    const patch = makeMtaPatch(submitted)
+    if (!patch) {
+      setMtaSaveState({ status: 'invalid' })
+      return
+    }
+
+    mtaPending.current = {}
+    mtaSaving.current = true
+    setMtaSaveState({ status: 'saving' })
+    let saved = false
+    try {
+      const res = await apiFetch('/api/config/deployment-mode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+        keepalive: true,
+      })
+      const data = await res.json()
+      if (!data.success) throw new Error(data.error || '')
+      const updatedFields = mtaFields.filter(field => field in submitted && !(field in mtaPending.current))
+      if (data.data?.mta_config) {
+        setMtaSettings(previous => readMtaFields(previous, data.data.mta_config, updatedFields))
+      }
+      saved = true
+      setMtaSaveState({ status: Object.keys(mtaPending.current).length ? 'dirty' : 'saved' })
+    } catch (error) {
+      mtaPending.current = { ...submitted, ...mtaPending.current }
+      setMtaSaveState({ status: 'error', message: error instanceof Error ? error.message : undefined })
+    } finally {
+      mtaSaving.current = false
+      if (saved && deployAutoSaveTimer.current === null) void savePendingConfig()
+    }
+  }, [])
+
+  const flushMtaConfig = useCallback(() => {
+    if (deployAutoSaveTimer.current !== null) clearTimeout(deployAutoSaveTimer.current)
+    deployAutoSaveTimer.current = null
+    void saveMtaConfig()
+  }, [saveMtaConfig])
+
+  useEffect(() => {
+    window.addEventListener('pagehide', flushMtaConfig)
+    return () => {
+      window.removeEventListener('pagehide', flushMtaConfig)
+      if (deployAutoSaveTimer.current !== null) flushMtaConfig()
+    }
+  }, [flushMtaConfig])
+
+  const updateMtaField = <K extends MtaField,>(field: K, value: MtaSettings[K]) => {
+    setMtaSettings(previous => ({ ...previous, [field]: value }))
+    mtaPending.current = { ...mtaPending.current, [field]: value }
+    setMtaSaveState({ status: 'dirty' })
+    if (deployAutoSaveTimer.current !== null) clearTimeout(deployAutoSaveTimer.current)
+    deployAutoSaveTimer.current = setTimeout(flushMtaConfig, 1500)
+  }
 
   // Load the deployment mode from the API (initial load + periodic service-status refresh)
   useEffect(() => {
@@ -64,36 +162,23 @@ export default function DeploymentSettings() {
             // Set the mode only on first load; later polling only updates the service-status indicators
             if (!deployModeInitDone.current) {
               deployModeInitDone.current = true
-              deploySkipNextAutoSave.current = true
-              localStorage.removeItem('vigilyx-mta-fail-open')
               const m = data.data.mode as DeployMode
               if (m === 'mirror' || m === 'mta') setDeployMode(m)
-              setDeployModeSource(data.data.source || 'default')
               setDeployModeLocked(!!data.data.locked)
-              const mc = data.data.mta_config || {}
-              if (data.data.mta_config) {
-                if (mc.mta_downstream_host) setMtaDownstreamHost(mc.mta_downstream_host)
-                if (mc.mta_downstream_port) setMtaDownstreamPort(String(mc.mta_downstream_port))
-                if (mc.mta_outbound_host !== undefined) setMtaOutboundHost(mc.mta_outbound_host || '')
-                if (mc.mta_outbound_port) setMtaOutboundPort(String(mc.mta_outbound_port))
-                if (mc.mta_outbound_starttls !== undefined) setMtaOutboundStarttls(mc.mta_outbound_starttls)
-                if (mc.mta_inline_timeout_secs) setMtaTimeout(String(mc.mta_inline_timeout_secs))
-                if (mc.mta_hostname) setMtaHostname(mc.mta_hostname)
-                if (mc.mta_max_connections) setMtaMaxConn(String(mc.mta_max_connections))
-                if (mc.mta_max_recipients) setMtaMaxRecipients(String(mc.mta_max_recipients))
-                if (mc.mta_starttls !== undefined) setMtaStarttls(mc.mta_starttls)
-                if (mc.mta_local_domains) setMtaLocalDomains(mc.mta_local_domains)
-                if (mc.mta_trusted_upstream_cidrs !== undefined) setMtaTrustedUpstreamCidrs(mc.mta_trusted_upstream_cidrs || '')
-                if (mc.mta_dlp_enabled !== undefined) setMtaDlpEnabled(mc.mta_dlp_enabled)
-                if (mc.mta_dlp_action) setMtaDlpAction(mc.mta_dlp_action)
-              }
-              setMtaFailOpen(mc.mta_fail_open === true)
+              const config = data.data.mta_config || {}
+              setMtaSettings(previous => readMtaFields(previous, config, mtaFields))
+              setConfigLoaded(true)
+              setMtaSaveState(null)
             }
             // Always keep service online/offline state updated
             if (data.data.detected_services) setDetectedServices(data.data.detected_services)
+          } else {
+            throw new Error(data.error || '')
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          if (!deployModeInitDone.current) setMtaSaveState({ status: 'loadError' })
+        })
       // MTA inline verdict distribution (polled alongside service status)
       apiFetch('/api/system/status')
         .then(res => res.json())
@@ -104,13 +189,12 @@ export default function DeploymentSettings() {
               accepted: mta.accepted ?? 0,
               quarantined: mta.quarantined ?? 0,
               rejected: mta.rejected ?? 0,
-              timeout_failopen: mta.timeout_failopen ?? 0,
             })
           } else {
             setMtaMetrics(null)
           }
         })
-        .catch(() => {})
+        .catch(() => setMtaMetrics(null))
     }
     load()
     const timer = setInterval(load, 15000)
@@ -156,45 +240,6 @@ export default function DeploymentSettings() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deployMode, t])
 
-  // Auto-save all MTA parameters (1.5s debounce)
-  useEffect(() => {
-    if (!deployInitLoaded.current) { deployInitLoaded.current = true; return }
-    if (deploySkipNextAutoSave.current) { deploySkipNextAutoSave.current = false; return }
-    if (deployAutoSaveTimer.current) clearTimeout(deployAutoSaveTimer.current)
-    deployAutoSaveTimer.current = setTimeout(async () => {
-      try {
-        const res = await apiFetch('/api/config/deployment-mode', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mta_downstream_host: mtaDownstreamHost || undefined,
-            mta_downstream_port: mtaDownstreamPort ? Number(mtaDownstreamPort) : undefined,
-            mta_outbound_host: mtaOutboundSettingsTouched ? mtaOutboundHost : undefined,
-            mta_outbound_port: mtaOutboundSettingsTouched && mtaOutboundPort ? Number(mtaOutboundPort) : undefined,
-            mta_outbound_starttls: mtaOutboundSettingsTouched ? mtaOutboundStarttls : undefined,
-            mta_inline_timeout_secs: mtaTimeout ? Number(mtaTimeout) : undefined,
-            mta_hostname: mtaHostname || undefined,
-            mta_max_connections: mtaMaxConn ? Number(mtaMaxConn) : undefined,
-            mta_max_recipients: mtaMaxRecipients ? Number(mtaMaxRecipients) : undefined,
-            mta_starttls: mtaStarttls,
-            mta_fail_open: mtaFailOpen,
-            mta_local_domains: mtaLocalDomains || undefined,
-            mta_trusted_upstream_cidrs: mtaTrustedUpstreamCidrs,
-            mta_dlp_enabled: mtaDlpEnabled,
-            mta_dlp_action: mtaDlpAction || undefined,
-          }),
-        })
-        const data = await res.json()
-        if (data.success) { setDeploySaved(true); setTimeout(() => setDeploySaved(false), 3000) }
-      } catch { /* silent */ }
-    }, 1500)
-    return () => { if (deployAutoSaveTimer.current) clearTimeout(deployAutoSaveTimer.current) }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mtaDownstreamHost, mtaDownstreamPort, mtaOutboundHost, mtaOutboundPort, mtaOutboundStarttls, mtaOutboundSettingsTouched, mtaTimeout, mtaHostname, mtaMaxConn, mtaMaxRecipients, mtaStarttls, mtaFailOpen, mtaLocalDomains, mtaTrustedUpstreamCidrs, mtaDlpEnabled, mtaDlpAction])
-
-  // Suppress unused variable warning — state is used for display logic
-  void deployModeSource
-
   return (
     <div className="s-section-content">
       <div className="s-section-title-block">
@@ -226,7 +271,7 @@ export default function DeploymentSettings() {
             return (
               <div
                 key={card.mode}
-                onClick={() => !deploySaving && !deployModeLocked && switchDeployMode(card.mode)}
+                onClick={() => !active && configLoaded && !deploySaving && !deployModeLocked && switchDeployMode(card.mode)}
                 style={{
                   padding: '14px 16px', borderRadius: 12, cursor: active ? 'default' : 'pointer',
                   border: `1.5px solid ${active ? card.color + '60' : 'var(--border-muted)'}`,
@@ -326,12 +371,11 @@ export default function DeploymentSettings() {
         {detectedServices.mta_online && mtaMetrics && (
           <div style={{ padding: '0 12px 12px' }}>
             <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>{t('settings.deployment.verdictMetrics')}</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 1, background: 'var(--border-muted)', borderRadius: 'var(--radius-md)', overflow: 'hidden' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 1, background: 'var(--border-muted)', borderRadius: 'var(--radius-md)', overflow: 'hidden' }}>
               {([
                 { label: t('settings.deployment.metricAccepted'), value: mtaMetrics.accepted, color: '#22c55e' },
                 { label: t('settings.deployment.metricQuarantined'), value: mtaMetrics.quarantined, color: '#f97316' },
                 { label: t('settings.deployment.metricRejected'), value: mtaMetrics.rejected, color: '#ef4444' },
-                { label: t('settings.deployment.metricTimeoutFailopen'), value: mtaMetrics.timeout_failopen, color: '#eab308' },
               ]).map(m => (
                 <div key={m.label} className="db-stats-cell">
                   <span className="db-stats-num" style={{ color: m.color }}>{m.value.toLocaleString()}</span>
@@ -342,22 +386,26 @@ export default function DeploymentSettings() {
           </div>
         )}
 
+        <fieldset disabled={!configLoaded} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0', padding: '0' }}>
           <div className="s-setting-row">
             <div className="s-setting-info"><span className="s-setting-label">{t('settings.deployment.downstreamMta')}</span></div>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <input className="s-input" style={{ width: 140, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                value={mtaDownstreamHost} onChange={e => { setMtaDownstreamHost(e.target.value); setSensitiveSetting('vigilyx-mta-downstream-host', e.target.value) }}
+                aria-label={t('settings.deployment.downstreamMta')} value={mtaSettings.mta_downstream_host} onChange={e => updateMtaField('mta_downstream_host', e.target.value)}
                 placeholder="192.0.2.25" />
               <span style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>:</span>
               <input className="s-input" style={{ width: 55, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                type="number" value={mtaDownstreamPort} onChange={e => { setMtaDownstreamPort(e.target.value); setSensitiveSetting('vigilyx-mta-downstream-port', e.target.value) }} />
+                type="number" aria-label={t('settings.deployment.downstreamPort')} value={mtaSettings.mta_downstream_port} onChange={e => updateMtaField('mta_downstream_port', e.target.value)} />
             </div>
           </div>
           <div className="s-setting-row">
-            <div className="s-setting-info"><span className="s-setting-label">{t('settings.deployment.localDomains')}</span></div>
+            <div className="s-setting-info">
+              <span className="s-setting-label">{t('settings.deployment.localDomains')}</span>
+              <span className="s-setting-desc" id="mta-local-domains-desc">{t('settings.deployment.localDomainsDesc')}</span>
+            </div>
             <input className="s-input" style={{ width: 200, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 11 }}
-              value={mtaLocalDomains} onChange={e => { setMtaLocalDomains(e.target.value); setSensitiveSetting('vigilyx-mta-local-domains', e.target.value) }}
+              aria-label={t('settings.deployment.localDomains')} value={mtaSettings.mta_local_domains} aria-describedby="mta-local-domains-desc" onChange={e => updateMtaField('mta_local_domains', e.target.value)}
               placeholder="example.com" />
           </div>
         </div>
@@ -369,16 +417,16 @@ export default function DeploymentSettings() {
           </div>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <input className="s-input" style={{ width: 180, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 12 }}
-              value={mtaOutboundHost}
-              onChange={e => { setMtaOutboundSettingsTouched(true); setMtaOutboundHost(e.target.value); setSensitiveSetting('vigilyx-mta-outbound-host', e.target.value) }}
+              aria-label={t('settings.deployment.outboundRelay')} value={mtaSettings.mta_outbound_host}
+              onChange={e => updateMtaField('mta_outbound_host', e.target.value)}
               placeholder="smtp-relay.example.com" />
             <span style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>:</span>
             <input className="s-input" style={{ width: 55, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 12 }}
-              type="number" value={mtaOutboundPort}
-              onChange={e => { setMtaOutboundSettingsTouched(true); setMtaOutboundPort(e.target.value); setSensitiveSetting('vigilyx-mta-outbound-port', e.target.value) }} />
+              type="number" aria-label={t('settings.deployment.outboundPort')} value={mtaSettings.mta_outbound_port}
+              onChange={e => updateMtaField('mta_outbound_port', e.target.value)} />
             <label style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer', marginLeft: 4 }}>
-              <input type="checkbox" checked={mtaOutboundStarttls}
-                onChange={e => { setMtaOutboundSettingsTouched(true); setMtaOutboundStarttls(e.target.checked) }} />
+              <input type="checkbox" checked={mtaSettings.mta_outbound_starttls}
+                onChange={e => updateMtaField('mta_outbound_starttls', e.target.checked)} />
               <span style={{ fontSize: 11 }}>{t('settings.deployment.outboundStarttls')}</span>
             </label>
           </div>
@@ -392,11 +440,8 @@ export default function DeploymentSettings() {
           <input
             className="s-input"
             style={{ width: 260, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 11 }}
-            value={mtaTrustedUpstreamCidrs}
-            onChange={e => {
-              setMtaTrustedUpstreamCidrs(e.target.value)
-              setSensitiveSetting('vigilyx-mta-trusted-upstream-cidrs', e.target.value)
-            }}
+            aria-label={t('settings.deployment.trustedUpstreams')} value={mtaSettings.mta_trusted_upstream_cidrs}
+            onChange={e => updateMtaField('mta_trusted_upstream_cidrs', e.target.value)}
             placeholder={t('settings.deployment.trustedUpstreamsPlaceholder')}
           />
         </div>
@@ -406,40 +451,36 @@ export default function DeploymentSettings() {
             <div className="s-setting-info"><span className="s-setting-label">{t('settings.deployment.detectionTimeout')}</span></div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <input className="s-input" style={{ width: 55, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 12 }}
-                type="number" value={mtaTimeout} onChange={e => { setMtaTimeout(e.target.value); localStorage.setItem('vigilyx-mta-timeout', e.target.value) }} />
+                type="number" aria-label={t('settings.deployment.detectionTimeout')} value={mtaSettings.mta_inline_timeout_secs} onChange={e => updateMtaField('mta_inline_timeout_secs', e.target.value)} />
               <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{t('settings.deployment.seconds')}</span>
             </div>
           </div>
           <div className="s-setting-row">
-            <div className="s-setting-info"><span className="s-setting-label">{t('settings.deployment.failurePolicy')}</span></div>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input type="checkbox" checked={mtaFailOpen}
-                onChange={e => { setMtaFailOpen(e.target.checked) }} />
-              <span style={{ fontSize: 11, color: mtaFailOpen ? '#f97316' : 'var(--accent-emerald)' }}>
-                {mtaFailOpen ? 'Fail-Open' : 'Fail-Closed'}
-              </span>
-            </label>
+            <div className="s-setting-info">
+              <span className="s-setting-label">{t('settings.deployment.failurePolicy')}</span>
+              <span className="s-setting-desc">{t('settings.deployment.requireInspection')}</span>
+            </div>
           </div>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0' }}>
           <div className="s-setting-row">
-            <div className="s-setting-info"><span className="s-setting-label">STARTTLS</span></div>
+            <div className="s-setting-info"><span className="s-setting-label">{t('settings.deployment.downstreamStarttls')}</span></div>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input type="checkbox" checked={mtaStarttls}
-                onChange={e => { setMtaStarttls(e.target.checked); localStorage.setItem('vigilyx-mta-starttls', String(e.target.checked)) }} />
-              <span style={{ fontSize: 11, color: mtaStarttls ? 'var(--accent-emerald)' : 'var(--text-tertiary)' }}>
-                {mtaStarttls ? t('settings.deployment.enabled') : t('settings.deployment.disabled')}
+              <input type="checkbox" aria-label={t('settings.deployment.downstreamStarttls')} checked={mtaSettings.mta_starttls}
+                onChange={e => updateMtaField('mta_starttls', e.target.checked)} />
+              <span style={{ fontSize: 11, color: mtaSettings.mta_starttls ? 'var(--accent-emerald)' : 'var(--text-tertiary)' }}>
+                {mtaSettings.mta_starttls ? t('settings.deployment.enabled') : t('settings.deployment.disabled')}
               </span>
             </label>
           </div>
           <div className="s-setting-row">
             <div className="s-setting-info"><span className="s-setting-label">{t('settings.deployment.outboundDlp')}</span></div>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input type="checkbox" checked={mtaDlpEnabled}
-                onChange={e => { setMtaDlpEnabled(e.target.checked); localStorage.setItem('vigilyx-mta-dlp-enabled', String(e.target.checked)) }} />
-              <span style={{ fontSize: 11, color: mtaDlpEnabled ? 'var(--accent-emerald)' : 'var(--text-tertiary)' }}>
-                {mtaDlpEnabled ? t('settings.deployment.enabled') : t('settings.deployment.disabled')}
+              <input type="checkbox" aria-label={t('settings.deployment.outboundDlp')} checked={mtaSettings.mta_dlp_enabled}
+                onChange={e => updateMtaField('mta_dlp_enabled', e.target.checked)} />
+              <span style={{ fontSize: 11, color: mtaSettings.mta_dlp_enabled ? 'var(--accent-emerald)' : 'var(--text-tertiary)' }}>
+                {mtaSettings.mta_dlp_enabled ? t('settings.deployment.enabled') : t('settings.deployment.disabled')}
               </span>
             </label>
           </div>
@@ -449,12 +490,12 @@ export default function DeploymentSettings() {
           <div className="s-setting-row">
             <div className="s-setting-info"><span className="s-setting-label">{t('settings.deployment.maxConnections')}</span></div>
             <input className="s-input" style={{ width: 70, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 12 }}
-              type="number" value={mtaMaxConn} onChange={e => { setMtaMaxConn(e.target.value); localStorage.setItem('vigilyx-mta-max-conn', e.target.value) }} />
+              type="number" aria-label={t('settings.deployment.maxConnections')} value={mtaSettings.mta_max_connections} onChange={e => updateMtaField('mta_max_connections', e.target.value)} />
           </div>
           <div className="s-setting-row">
             <div className="s-setting-info"><span className="s-setting-label">{t('settings.deployment.hostname')}</span></div>
             <input className="s-input" style={{ width: 140, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 12 }}
-              value={mtaHostname} onChange={e => { setMtaHostname(e.target.value); setSensitiveSetting('vigilyx-mta-hostname', e.target.value) }}
+              aria-label={t('settings.deployment.hostname')} value={mtaSettings.mta_hostname} onChange={e => updateMtaField('mta_hostname', e.target.value)}
               placeholder="vigilyx-mta" />
           </div>
         </div>
@@ -471,28 +512,40 @@ export default function DeploymentSettings() {
             min={1}
             max={10000}
             step={1}
-            value={mtaMaxRecipients}
+            aria-label={t('settings.deployment.maxRecipients')} value={mtaSettings.mta_max_recipients}
             aria-describedby="mta-max-recipients-desc"
-            onChange={e => {
-              setMtaMaxRecipients(e.target.value)
-              localStorage.setItem('vigilyx-mta-max-recipients', e.target.value)
-            }}
-            onBlur={() => {
-              const parsed = Number(mtaMaxRecipients)
-              const normalized = Number.isFinite(parsed) ? Math.min(10000, Math.max(1, Math.trunc(parsed))) : 50
-              setMtaMaxRecipients(String(normalized))
-              localStorage.setItem('vigilyx-mta-max-recipients', String(normalized))
-            }}
+            onChange={e => updateMtaField('mta_max_recipients', e.target.value)}
           />
         </div>
+        </fieldset>
       </div>
       </>)}
 
-      {/* Auto-save status notice */}
-      {deploySaved && (
-        <div className="s-deploy-success" style={{ marginTop: 12 }}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+      {mtaSaveState?.status === 'saved' && (
+        <div className="s-deploy-success" role="status" style={{ marginTop: 12 }}>
           {t('settings.deployment.configSaved')}
+        </div>
+      )}
+      {mtaSaveState?.status === 'saving' && (
+        <div role="status" style={{ marginTop: 12 }}>{t('settings.saving')}</div>
+      )}
+      {mtaSaveState?.status === 'dirty' && (
+        <button type="button" className="s-btn-primary" onClick={flushMtaConfig}>
+          {t('settings.deployment.saveNow')}
+        </button>
+      )}
+      {mtaSaveState && ['error', 'invalid', 'loadError'].includes(mtaSaveState.status) && (
+        <div role="alert" style={{ color: '#ef4444', marginTop: 12 }}>
+          {mtaSaveState.message || t(
+            mtaSaveState.status === 'invalid' ? 'settings.deployment.invalidNumbers'
+              : mtaSaveState.status === 'loadError' ? 'settings.deployment.configLoadFailed'
+                : 'settings.saveFailed',
+          )}
+          {mtaSaveState.status === 'error' && (
+            <button type="button" className="s-btn-ghost" onClick={flushMtaConfig}>
+              {t('settings.deployment.retrySave')}
+            </button>
+          )}
         </div>
       )}
     </div>

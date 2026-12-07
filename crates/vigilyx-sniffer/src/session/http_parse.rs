@@ -67,7 +67,7 @@ impl ShardedSessionManager {
 
         // 1. TCP SegmentaddStreambuffer (Reuse SMTP Same1 TcpHalfStream)
         let segment = TcpSegment {
-            seq: packet.tcp_seq,
+            seq: packet.payload_seq(),
             data: packet.payload.clone(),
             is_fin: (packet.tcp_flags & TCP_FIN) != 0,
             is_rst: (packet.tcp_flags & TCP_RST) != 0,

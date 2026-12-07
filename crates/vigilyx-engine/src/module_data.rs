@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::modules::domain_impersonation::DomainImpersonationTargets;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use vigilyx_db::security::embedded_module_data_seed;
@@ -96,6 +97,9 @@ pub struct ModuleDataRegistry {
     lists: HashMap<String, Vec<String>>,
     /// Structured / complex data (brand mappings, etc.) — accessed via JSON Value.
     structured: HashMap<String, serde_json::Value>,
+    /// Canonical compound suffix -> number of labels, for mailbox/domain alignment.
+    compound_suffixes: HashMap<String, usize>,
+    pub(crate) impersonation_targets: DomainImpersonationTargets,
 }
 
 impl ModuleDataRegistry {
@@ -169,10 +173,39 @@ impl ModuleDataRegistry {
             "Module data registry built from seed"
         );
 
+        registry.index_compound_suffixes();
+        registry.impersonation_targets = DomainImpersonationTargets::from_registry(&registry);
         Ok(registry)
     }
 
     // ── Accessors ───────────────────────────────────────────────────
+
+    fn index_compound_suffixes(&mut self) {
+        self.compound_suffixes = self
+            .get_list("compound_tlds")
+            .iter()
+            .map(|item| {
+                let suffix = item.trim_start_matches('.').to_ascii_lowercase();
+                let labels = suffix.split('.').count();
+                (suffix, labels)
+            })
+            .collect();
+    }
+
+    /// Longest configured match, considering only complete labels in the
+    /// already normalized input. Keep the index with the policy snapshot so
+    /// a reload publishes overrides and lookup behavior together.
+    pub(crate) fn public_suffix_labels(&self, mut domain: &str) -> usize {
+        loop {
+            if let Some(count) = self.compound_suffixes.get(domain) {
+                return *count;
+            }
+            match domain.split_once('.') {
+                Some((_, parent)) => domain = parent,
+                None => return 1,
+            }
+        }
+    }
 
     /// Check if a value exists in a named set (case-insensitive).
     #[inline]
@@ -224,6 +257,10 @@ impl ModuleDataRegistry {
         let set: HashSet<String> = items.iter().map(|s| s.to_lowercase()).collect();
         self.sets.insert(name.to_string(), set);
         self.lists.insert(name.to_string(), items);
+        if name == "compound_tlds" {
+            self.index_compound_suffixes();
+            self.impersonation_targets = DomainImpersonationTargets::from_registry(self);
+        }
     }
 
     /// Serialize the effective (merged) data back to JSON for the API response.
@@ -502,6 +539,29 @@ mod tests {
             merged["lists"]["fixture_profiles"]["items"][1]["brand"],
             "new_brand"
         );
+    }
+
+    #[test]
+    fn compound_suffix_index_matches_longest_label_after_overrides() {
+        let seed =
+            r#"{"lists":{"compound_tlds":{"items":[".CO.UK","district.co.uk","region.test"]}}}"#;
+        let defaults =
+            ModuleDataRegistry::from_seed_and_overrides(seed, &Default::default()).unwrap();
+        let overrides = serde_json::from_str(
+            r#"{"overrides":{"compound_tlds":{"added":[".TEAM.Example"],"removed":["district.co.uk"]}}}"#
+        ).unwrap();
+        let updated = ModuleDataRegistry::from_seed_and_overrides(seed, &overrides).unwrap();
+        for (domain, before, after) in [
+            ("district.co.uk", 3, 2),
+            ("mail.district.co.uk", 3, 2),
+            ("office.team.example", 1, 2),
+            ("notco.uk", 1, 1),
+            ("region.test", 2, 2),
+            ("local", 1, 1),
+        ] {
+            assert_eq!(defaults.public_suffix_labels(domain), before, "{domain}");
+            assert_eq!(updated.public_suffix_labels(domain), after, "{domain}");
+        }
     }
 
     #[test]

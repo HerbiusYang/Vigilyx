@@ -7,7 +7,7 @@ use std::time::Instant;
 use tracing::{debug, info, trace, warn};
 use vigilyx_core::{
     Direction, EmailContent, EmailSession, MAX_RETAINED_RAW_MIME_BYTES, MAX_SMTP_DIALOG_ENTRIES,
-    Protocol, SessionStatus, SmtpAuthInfo, SmtpDialogEntry,
+    Protocol, SessionStatus, SmtpAuthInfo, SmtpDialogEntry, SmtpState,
 };
 
 impl ShardedSessionManager {
@@ -128,8 +128,14 @@ impl ShardedSessionManager {
         // buffering. Preserve the MIME parser's independent content-coverage
         // result instead of turning a degraded parse back into "complete".
         session.content.is_complete = is_complete && parser_complete;
-        if !session.content.is_complete && session.error_reason.is_none() {
-            session.error_reason = Some("inspection:mime_content_incomplete".to_string());
+        if !session.content.is_complete {
+            Self::merge_inspection_reason(&mut session.error_reason, "mime_content_incomplete");
+            if !is_complete {
+                Self::merge_inspection_reason(&mut session.error_reason, "smtp_payload_incomplete");
+            }
+            if !parser_complete {
+                Self::merge_inspection_reason(&mut session.error_reason, "mime_parse_incomplete");
+            }
         }
         let body_bytes = session
             .content
@@ -148,7 +154,7 @@ impl ShardedSessionManager {
             self.mark_session_dirty(dirty, key);
         }
 
-        if is_complete {
+        if session.content.is_complete {
             self.stats
                 .smtp_pipeline
                 .smtp_restored_ok
@@ -197,19 +203,16 @@ impl ShardedSessionManager {
             let Some(smtp_state) = session_data.smtp_state.as_mut() else {
                 return;
             };
-            let emails = smtp_state.take_completed_messages();
-            smtp_state.clear_data_buffer();
-            emails
+            // The parser may already be collecting a later BDAT in this TCP
+            // segment. DataEnd owns only its completed transaction.
+            smtp_state.take_completed_transaction()
         };
 
         if emails.is_empty() {
             return;
         }
 
-        session_data.session.email_count = session_data
-            .session
-            .email_count
-            .saturating_add(emails.len() as u32);
+        session_data.session.email_count = 1;
         let last_index = emails.len() - 1;
 
         for (index, email_data) in emails.into_iter().enumerate() {
@@ -217,8 +220,8 @@ impl ShardedSessionManager {
             match self.mime_parser.parse(&email_data.data) {
                 Ok(mut content) => {
                     let is_complete = email_data.is_complete
-                        && session_data.client_stream.gap_bytes_skipped == 0
-                        && session_data.server_stream.gap_bytes_skipped == 0;
+                        && !session_data.client_stream.has_capture_gap()
+                        && !session_data.server_stream.has_capture_gap();
                     Self::retain_raw_mime_for_gap(&mut content, &email_data.data, is_complete);
                     if is_last {
                         if let Some(message_id) = self.record_smtp_restore(
@@ -232,17 +235,20 @@ impl ShardedSessionManager {
                             restore_origin,
                             true,
                         ) {
-                            self.enqueue_smtp_relay_probe(session_data, message_id);
+                            self.observe_smtp_relay_restore(
+                                &session_data.session,
+                                session_data.last_packet_at,
+                                message_id,
+                            );
                         }
                     } else {
                         let mut snapshot = session_data.session.clone();
                         snapshot.id = uuid::Uuid::new_v4();
+                        snapshot.status = SessionStatus::Completed;
+                        snapshot.ended_at = Some(session_data.last_packet_at);
                         snapshot.email_count = 1;
-                        snapshot.mail_from = None;
-                        snapshot.rcpt_to.clear();
                         snapshot.subject = None;
                         snapshot.message_id = None;
-                        snapshot.error_reason = None;
                         let mut ignored_dirty = false;
                         if let Some(message_id) = self.record_smtp_restore(
                             &mut snapshot,
@@ -255,7 +261,11 @@ impl ShardedSessionManager {
                             restore_origin,
                             false,
                         ) {
-                            self.enqueue_smtp_relay_probe(session_data, message_id);
+                            self.observe_smtp_relay_restore(
+                                &snapshot,
+                                session_data.last_packet_at,
+                                message_id,
+                            );
                         }
                         self.completed_email_queue.push(snapshot);
                     }
@@ -269,8 +279,8 @@ impl ShardedSessionManager {
                         session_data.session.content.is_complete = false;
                         session_data.session.error_reason =
                             Some(format!("inspection:mime_parse_failed:{e:?}"));
-                        if session_data.client_stream.gap_bytes_skipped > 0
-                            || session_data.server_stream.gap_bytes_skipped > 0
+                        if session_data.client_stream.has_capture_gap()
+                            || session_data.server_stream.has_capture_gap()
                         {
                             Self::merge_inspection_reason(
                                 &mut session_data.session.error_reason,
@@ -292,6 +302,8 @@ impl ShardedSessionManager {
                     } else {
                         let mut snapshot = session_data.session.clone();
                         snapshot.id = uuid::Uuid::new_v4();
+                        snapshot.status = SessionStatus::Completed;
+                        snapshot.ended_at = Some(session_data.last_packet_at);
                         snapshot.email_count = 1;
                         snapshot.content = EmailContent::default();
                         snapshot.content.is_complete = false;
@@ -318,6 +330,79 @@ impl ShardedSessionManager {
                 diag_snapshot.buffered_email_bytes,
             );
         }
+
+        // The same TCP read can include a later envelope or a partial BDAT.
+        // Keep its window and quota until that transaction has finished too.
+        if session_data.smtp_state.as_ref().is_some_and(|state| {
+            matches!(
+                state.state(),
+                SmtpState::DataDone | SmtpState::Greeted | SmtpState::Quit
+            ) && !state.has_pending_data()
+        }) {
+            session_data
+                .client_stream
+                .retire_processed(&mut session_data.client_processed_offset, 0);
+            session_data
+                .server_stream
+                .retire_processed(&mut session_data.server_processed_offset, 0);
+        }
+    }
+
+    /// Keep the current UUID through its final SMTP reply. At the next MAIL
+    /// move the previous message to the publish queue before reusing the TCP
+    /// state, so a worker flush between commands cannot change the result.
+    fn begin_smtp_envelope(&self, data: &mut Sessiondata) {
+        self.maybe_mark_protocol_anomaly(data);
+        let previous = &data.session;
+        let mut next = EmailSession::new(
+            previous.protocol,
+            previous.client_ip.clone(),
+            previous.client_port,
+            previous.server_ip.clone(),
+            previous.server_port,
+        );
+        next.started_at = data.last_packet_at;
+        next.source = previous.source;
+        next.auth_info = previous.auth_info.clone();
+        next.transport_tls = previous.transport_tls;
+        next.smtp_helo.clone_from(&previous.smtp_helo);
+        next.content.is_encrypted = previous.content.is_encrypted;
+        if data.client_stream.has_capture_gap() || data.server_stream.has_capture_gap() {
+            Self::merge_inspection_reason(&mut next.error_reason, "smtp_stream_gap");
+        }
+        if data.stream_buffers_evicted {
+            Self::merge_inspection_reason(&mut next.error_reason, "stream_buffer_evicted");
+        }
+
+        // TCP counters are charged once even when a packet spans envelopes.
+        // Attribute the boundary packet to the new envelope.
+        next.packet_count = 1;
+        next.total_bytes = data.last_packet_payload_len;
+        let mut previous = std::mem::replace(&mut data.session, next);
+        previous.packet_count = previous.packet_count.saturating_sub(1);
+        previous.total_bytes = previous
+            .total_bytes
+            .saturating_sub(data.last_packet_payload_len);
+        if previous.is_terminal_for_analysis() {
+            // An idle timeout may have published the prior UUID before this
+            // retained connection resumed. Keep its original terminal result.
+            if data.dirty {
+                self.completed_email_queue.push(previous);
+            }
+            if !data.active_counter_open && !data.slot_released {
+                data.active_counter_open = true;
+                self.stats
+                    .active
+                    .active_sessions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            previous.status = SessionStatus::Completed;
+            previous.ended_at = Some(data.last_packet_at);
+            self.completed_email_queue.push(previous);
+        }
+        data.smtp_restore_issue_logged = false;
+        data.smtp_pending_diag_logged = false;
     }
 
     pub(super) fn handle_smtp_client_commands(
@@ -327,6 +412,18 @@ impl ShardedSessionManager {
         pending_restore_issue_trigger: &mut Option<&'static str>,
     ) {
         for cmd in commands {
+            // MAIL can be absent from a midstream capture.
+            if session_data.session.email_count > 0
+                && matches!(
+                    cmd,
+                    SmtpCommand::MailFrom(_)
+                        | SmtpCommand::RcptTo(_)
+                        | SmtpCommand::Data
+                        | SmtpCommand::Bdat { .. }
+                )
+            {
+                self.begin_smtp_envelope(session_data);
+            }
             let dialog_text = match &cmd {
                 SmtpCommand::Greeting(host) => Some(format!("EHLO {}", host)),
                 SmtpCommand::MailFrom(email) => Some(format!("MAIL FROM:<{}>", email)),
@@ -375,7 +472,8 @@ impl ShardedSessionManager {
 
             match cmd {
                 SmtpCommand::MailFrom(email) => {
-                    session_data.session.mail_from = Some(email);
+                    session_data.session.mail_from = (!email.is_empty()).then_some(email);
+                    session_data.session.rcpt_to.clear();
                     if !session_data.dirty {
                         session_data.dirty = true;
                         self.dirty_queue.push(session_data.key.clone());
@@ -397,6 +495,11 @@ impl ShardedSessionManager {
                 }
                 SmtpCommand::DataEnd => {
                     self.finalize_completed_smtp_email(session_data, "data_end", "after DATA");
+                }
+                SmtpCommand::Reset if session_data.session.email_count == 0 => {
+                    session_data.session.mail_from = None;
+                    session_data.session.rcpt_to.clear();
+                    self.mark_session_dirty(&mut session_data.dirty, &session_data.key);
                 }
                 SmtpCommand::Quit
                     if session_data.session.status != SessionStatus::Timeout
@@ -474,7 +577,11 @@ impl ShardedSessionManager {
                         "after pipelined DATA",
                     );
                 }
-                _ => {}
+                cmd => self.handle_smtp_client_commands(
+                    session_data,
+                    smallvec::smallvec![cmd],
+                    pending_restore_issue_trigger,
+                ),
             }
         }
 
@@ -749,7 +856,7 @@ impl ShardedSessionManager {
 
             // Create TCP Segment Add Streambuffer
             let segment = TcpSegment {
-                seq: packet.tcp_seq,
+                seq: packet.payload_seq(),
                 data: packet.payload.clone(), // Arc refcount +1, Avoid O(n) memcpy
                 is_fin: saw_fin,
                 is_rst: saw_rst,
@@ -758,7 +865,7 @@ impl ShardedSessionManager {
 
             // according to Add ofStreambuffer
             match packet.direction {
-                Direction::Outbound => {
+                Direction::Outbound => 'client: {
                     // clientdata (Command emailContent)
                     if let Err(stream_err) = session_data.client_stream.add_segment(segment) {
                         if matches!(stream_err, crate::stream::StreamError::GlobalBudgetExceeded) {
@@ -787,6 +894,12 @@ impl ShardedSessionManager {
                         return;
                     }
 
+                    // A terminator can arrive before a missing earlier fragment.
+                    // Keep the unconsumed tail until the bridge arrives or final
+                    // close salvage deliberately publishes incomplete coverage.
+                    if session_data.client_stream.has_pending_prefix() {
+                        break 'client;
+                    }
                     let prepend_shift = session_data.client_stream.prepend_shift;
                     // Gap accounting uses its own short-lived stream borrow so
                     // the reassembled-data borrow below can coexist with the
@@ -887,6 +1000,9 @@ impl ShardedSessionManager {
                         (prepend_commands, commands, reassembled.len())
                     };
 
+                    session_data.client_processed_offset = reassembled_len;
+                    session_data.client_stream.prepend_shift = 0;
+
                     self.handle_smtp_client_commands(
                         session_data,
                         prepend_commands,
@@ -897,9 +1013,18 @@ impl ShardedSessionManager {
                         commands,
                         &mut pending_restore_issue_trigger,
                     );
-
-                    session_data.client_processed_offset = reassembled_len;
-                    session_data.client_stream.prepend_shift = 0;
+                    // The parser owns its active payload and framing state.
+                    // Keep its MIME reservation until the transaction finishes.
+                    if session_data.client_stream.has_large_anchored_window(
+                        session_data.client_syn_seq.map(|isn| isn.wrapping_add(1)),
+                    ) && let Some(state) = session_data.smtp_state.as_ref()
+                        && state.has_pending_data()
+                    {
+                        session_data.client_stream.retire_processed(
+                            &mut session_data.client_processed_offset,
+                            state.buffered_email_bytes(),
+                        );
+                    }
                 }
                 Direction::Inbound => {
                     // ServicehandlerResponsedata (downgradelevel trace)
@@ -1065,6 +1190,9 @@ impl ShardedSessionManager {
                         (prepend_responses, responses, reassembled.len())
                     };
 
+                    session_data.server_processed_offset = reassembled_len;
+                    session_data.server_stream.prepend_shift = 0;
+
                     self.handle_smtp_server_progress(
                         session_data,
                         &prepend_responses,
@@ -1075,9 +1203,6 @@ impl ShardedSessionManager {
                         &responses,
                         &mut pending_restore_issue_trigger,
                     );
-
-                    session_data.server_processed_offset = reassembled_len;
-                    session_data.server_stream.prepend_shift = 0;
                 }
             }
 

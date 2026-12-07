@@ -902,6 +902,10 @@ pub fn api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             admin_only(post(security_handlers::quarantine::release_quarantine)),
         )
         .route(
+            "/security/quarantine/{id}/reconcile",
+            admin_only(post(security_handlers::quarantine::reconcile_quarantine)),
+        )
+        .route(
             "/security/quarantine/{id}/preview",
             audit_read_only(get(security_handlers::quarantine::preview_quarantine)),
         )
@@ -943,6 +947,10 @@ pub fn api_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/security/verdicts",
             security_read_only(get(security_handlers::list_recent_verdicts)),
+        )
+        .route(
+            "/security/semantic-model",
+            security_read_only(get(security_handlers::get_semantic_model)),
         )
         .route(
             "/security/delivery-risk/details",

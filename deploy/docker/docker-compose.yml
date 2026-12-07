@@ -296,6 +296,24 @@ services:
       - DATABASE_URL=postgres://vigilyx_api:${PG_API_PASSWORD}@postgres:5432/${PG_DB:-vigilyx}
       - REDIS_URL=redis://vigilyx_api:${REDIS_API_PASSWORD}@redis:6379
       - MQ_AUTH_TOKEN=${MQ_AUTH_TOKEN:?请在 .env 中设置 MQ_AUTH_TOKEN}
+      # Release uses the same SMTP routing and DLP policy as the MTA.
+      - MTA_DOWNSTREAM_HOST=${MTA_DOWNSTREAM_HOST:-}
+      - MTA_DOWNSTREAM_PORT=${MTA_DOWNSTREAM_PORT:-25}
+      - MTA_DOWNSTREAM_STARTTLS=${MTA_DOWNSTREAM_STARTTLS:-true}
+      - MTA_RELAY_CA_PEM=${MTA_RELAY_CA_PEM:-}
+      - MTA_OUTBOUND_HOST=${MTA_OUTBOUND_HOST:-}
+      - MTA_OUTBOUND_PORT=${MTA_OUTBOUND_PORT:-25}
+      - MTA_OUTBOUND_STARTTLS=${MTA_OUTBOUND_STARTTLS:-true}
+      - VIGILYX_ALLOW_PLAINTEXT_SMTP=${VIGILYX_ALLOW_PLAINTEXT_SMTP:-false}
+      - MTA_LOCAL_DOMAINS=${MTA_LOCAL_DOMAINS:-}
+      - MTA_TRUSTED_UPSTREAM_CIDRS=${MTA_TRUSTED_UPSTREAM_CIDRS:-}
+      - MTA_HOSTNAME=${MTA_HOSTNAME:-vigilyx-mta}
+      - MTA_INLINE_TIMEOUT_SECS=${MTA_INLINE_TIMEOUT_SECS:-8}
+      - MTA_MAX_CONNECTIONS=${MTA_MAX_CONNECTIONS:-100}
+      - MTA_MAX_RECIPIENTS=${MTA_MAX_RECIPIENTS:-50}
+      - MTA_DLP_ENABLED=${MTA_DLP_ENABLED:-true}
+      - MTA_DLP_ACTION=${MTA_DLP_ACTION:-quarantine}
+      - MTA_DLP_MIN_LEVEL=${MTA_DLP_MIN_LEVEL:-3}
       # Optional operational read cache. These values are ignored while all
       # read-cache switches remain false; the cache is never a readiness dependency.
       - READ_CACHE_ENABLED=${READ_CACHE_ENABLED:-false}
@@ -772,6 +790,7 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.mta
     container_name: vigilyx-mta
+    stop_grace_period: 105s
     logging: *default-logging
     read_only: true
     cap_drop: ["ALL"]
@@ -779,6 +798,9 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=64m
+    networks:
+      - default
+      - sandbox_internal
     # Expose only the configured SMTP/SMTPS ports. Keep 587 submission closed until SMTP AUTH is implemented.
     ports:
       - "${MTA_LISTEN:-127.0.0.1}:${MTA_SMTP_PORT:-25}:${MTA_SMTP_PORT:-25}"
@@ -786,6 +808,7 @@ services:
     volumes:
       - vigilyx_data:/app/data
       - mta_certs:/app/certs:ro
+      - vigilyx_intent_models:/app/models/intent:ro
     environment:
       - TZ=${SERVER_TIMEZONE:-Asia/Shanghai}
       - RUST_LOG=${RUST_LOG_MTA:-info,vigilyx_mta=info,vigilyx_engine=info}
@@ -793,10 +816,12 @@ services:
       - VIGILYX_CONFIG_ENCRYPTION_KEY=${VIGILYX_CONFIG_ENCRYPTION_KEY:?请在 .env 中设置 VIGILYX_CONFIG_ENCRYPTION_KEY}
       - REDIS_URL=redis://vigilyx_mta:${REDIS_MTA_PASSWORD}@redis:6379
       - MQ_AUTH_TOKEN=${MQ_AUTH_TOKEN:?请在 .env 中设置 MQ_AUTH_TOKEN}
-      - MTA_DOWNSTREAM_HOST=${MTA_DOWNSTREAM_HOST:-127.0.0.1}
+      - MTA_DOWNSTREAM_HOST=${MTA_DOWNSTREAM_HOST:-}
       - MTA_DOWNSTREAM_PORT=${MTA_DOWNSTREAM_PORT:-25}
       - MTA_DOWNSTREAM_STARTTLS=${MTA_DOWNSTREAM_STARTTLS:-true}
-      # Outbound routing (internal -> external; if unset, reuse the inbound downstream)
+      - MTA_RELAY_CA_PEM=${MTA_RELAY_CA_PEM:-}
+      - VIGILYX_ALLOW_PLAINTEXT_SMTP=${VIGILYX_ALLOW_PLAINTEXT_SMTP:-false}
+      # Outbound routing (internal -> external; disabled when no relay is configured)
       - MTA_OUTBOUND_HOST=${MTA_OUTBOUND_HOST:-}
       - MTA_OUTBOUND_PORT=${MTA_OUTBOUND_PORT:-25}
       - MTA_OUTBOUND_STARTTLS=${MTA_OUTBOUND_STARTTLS:-true}
@@ -811,7 +836,6 @@ services:
       - MTA_SMTPS_PORT=${MTA_SMTPS_PORT:-465}
       - MTA_HOSTNAME=${MTA_HOSTNAME:-vigilyx-mta}
       - MTA_INLINE_TIMEOUT_SECS=${MTA_INLINE_TIMEOUT_SECS:-8}
-      - MTA_FAIL_OPEN=${MTA_FAIL_OPEN:-false}
       - MTA_REQUIRE_STARTTLS=${MTA_REQUIRE_STARTTLS:-true}
       - MTA_MAX_CONNECTIONS=${MTA_MAX_CONNECTIONS:-100}
       # Per-source-IP cap defaults to 10; raise only for trusted relays that
@@ -821,6 +845,8 @@ services:
       # Shared DATA/BDAT memory budget across all connections (32-1024 MiB).
       # A connection count cap alone still permits synchronized large buffers.
       - MTA_MESSAGE_MEMORY_BUDGET_MB=${MTA_MESSAGE_MEMORY_BUDGET_MB:-256}
+      - MTA_AUDIT_OUTBOX_PATH=${MTA_AUDIT_OUTBOX_PATH:-/app/data/mta-final-audit.sqlite3}
+      - MTA_AUDIT_OUTBOX_CAPACITY=${MTA_AUDIT_OUTBOX_CAPACITY:-4096}
       - MTA_MAX_RECIPIENTS=${MTA_MAX_RECIPIENTS:-50}
       - MTA_DLP_ENABLED=${MTA_DLP_ENABLED:-true}
       - MTA_DLP_ACTION=${MTA_DLP_ACTION:-quarantine}
@@ -837,7 +863,10 @@ services:
       - CLAMAV_ENABLED=${CLAMAV_ENABLED:-false}
       - CLAMAV_HOST=${CLAMAV_HOST:-clamav}
       - CLAMAV_PORT=${CLAMAV_PORT:-3310}
-      # URL detonation is deferred and opt-in; never part of MTA inline.
+      # Optional isolated sandbox integrations. Enable only with the matching service.
+      - SANDBOX_URL=${SANDBOX_URL:-}
+      - SANDBOX_API_TOKEN=${SANDBOX_API_TOKEN:-}
+      - SANDBOX_TIMEOUT_SECS=${SANDBOX_TIMEOUT_SECS:-300}
       - SANDBOX_URL_ANALYSIS_ENABLED=${SANDBOX_URL_ANALYSIS_ENABLED:-false}
       - SANDBOX_URL_ANALYSIS_TIMEOUT_SECS=${SANDBOX_URL_ANALYSIS_TIMEOUT_SECS:-120}
       - PROCESS_SANDBOX_ENABLED=${PROCESS_SANDBOX_ENABLED:-false}
@@ -859,11 +888,16 @@ services:
       # Stage-B nested-message identity/freeze compound stays disabled unless separately enabled after shadow validation.
       - VIGILYX_NESTED_MESSAGE_IDENTITY_FREEZE_ENABLED=${VIGILYX_NESTED_MESSAGE_IDENTITY_FREEZE_ENABLED:-false}
       - VIGILYX_EMAIL_SEMANTIC_STAGE_B=${VIGILYX_EMAIL_SEMANTIC_STAGE_B:-false}
+      - VIGILYX_EXTERNAL_CREDENTIAL_LINK_STAGE_B=${VIGILYX_EXTERNAL_CREDENTIAL_LINK_STAGE_B:-false}
+      - VIGILYX_REPLY_TO_HANDOFF_STAGE_B=${VIGILYX_REPLY_TO_HANDOFF_STAGE_B:-false}
       - VIGILYX_EMAIL_ATTACK_HARDENING_STAGE_B=${VIGILYX_EMAIL_ATTACK_HARDENING_STAGE_B:-false}
       - VIGILYX_INTERNAL_DOMAINS=${VIGILYX_INTERNAL_DOMAINS:-}
       - VIGILYX_TRUSTED_AUTH_SERV_IDS=${VIGILYX_TRUSTED_AUTH_SERV_IDS:-}
       # Dedicated token for the MTA status endpoint.
       - MTA_API_TOKEN=${MTA_API_TOKEN:?请在 .env 中设置 MTA_API_TOKEN}
+      - SEMANTIC_INTENT_MODEL_DIR=${SEMANTIC_INTENT_MODEL_DIR:-}
+      - SEMANTIC_INTENT_THREADS=${SEMANTIC_INTENT_THREADS:-4}
+      - SEMANTIC_INTENT_SCORE_THRESHOLD=${SEMANTIC_INTENT_SCORE_THRESHOLD:-}
       # Proxy configuration (for external intel lookups)
       - HTTP_PROXY=${HTTP_PROXY:-}
       - HTTPS_PROXY=${HTTPS_PROXY:-}
@@ -883,7 +917,20 @@ services:
     profiles:
       - mta
     healthcheck:
-      test: ["CMD-SHELL", "printf 'QUIT\\r\\n' | curl --fail --silent --max-time 4 telnet://127.0.0.1:${MTA_SMTP_PORT:-25} >/dev/null"]
+      # Exercise the SMTP protocol on both published listeners. The loopback
+      # checks use the service's own certificate, which may name an external MX.
+      test:
+        - CMD-SHELL
+        - >-
+          probe_host="$${MTA_LISTEN_HOST:-127.0.0.1}";
+          case "$$probe_host" in
+            0.0.0.0) probe_host=127.0.0.1 ;;
+            '[::]') probe_host='[::1]' ;;
+          esac;
+          curl --noproxy '*' -fsSk --max-time 2 --ssl-reqd --request NOOP
+          "smtp://$$probe_host:$${MTA_SMTP_PORT}" >/dev/null
+          && curl --noproxy '*' -fsSk --max-time 2 --request NOOP
+          "smtps://$$probe_host:$${MTA_SMTPS_PORT}" >/dev/null
       interval: 30s
       timeout: 5s
       start_period: 30s

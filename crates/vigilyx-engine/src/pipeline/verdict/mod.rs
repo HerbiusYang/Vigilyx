@@ -110,7 +110,7 @@ pub fn aggregate_verdict_with_session(
     // condition because a clean result cannot account for those bytes.
     if let Some(session) = session
         && session.has_analyzable_content()
-        && !session.content.is_complete
+        && (!session.content.is_complete || session.inspection_error().is_some())
     {
         apply_incomplete_inspection_policy(
             &mut verdict,
@@ -212,15 +212,43 @@ pub fn aggregate_verdict_with_session(
         }
     }
 
+    if let Some(session) = session {
+        for (status, reason, detail) in [
+            (
+                vigilyx_core::SmimeInspection::Encrypted,
+                "smime_encrypted",
+                "S/MIME inner content requires a recipient decryption key",
+            ),
+            (
+                vigilyx_core::SmimeInspection::Unreadable,
+                "smime_unreadable",
+                "S/MIME inner content could not be inspected",
+            ),
+        ] {
+            if session
+                .content
+                .smime_parts
+                .values()
+                .any(|part| *part == status)
+            {
+                annotate_incomplete_inspection(&mut verdict, reason, detail);
+            }
+        }
+    }
+
     let parser_content_gap = session.map(|session| {
         session.content.truncated
             || session.content.dropped_attachments > 0
             || session.content.links_truncated
     }) == Some(true);
-    if parser_content_gap || !quarantine_modules.is_empty() {
+    let smime_gap = session.is_some_and(|s| s.content.has_uninspected_smime());
+    if parser_content_gap || smime_gap || !quarantine_modules.is_empty() {
         let mut reasons = Vec::new();
         if parser_content_gap {
             reasons.push("parser truncated or dropped message content/attachments".to_string());
+        }
+        if smime_gap {
+            reasons.push("S/MIME inner content could not be inspected".to_string());
         }
         if !quarantine_modules.is_empty() {
             reasons.push(format!(
@@ -1013,6 +1041,37 @@ mod tests {
         assert_eq!(
             canonical,
             "Low risk (generic_lure_observed, targeted_credential_phishing, account_security_phishing)"
+        );
+    }
+
+    #[test]
+    fn inspection_diagnostic_limits_coverage_even_when_mime_is_complete() {
+        init_test_scenario_patterns();
+        let mut session = make_session("Meeting", "Room 201", "staff@example.invalid");
+        let results = HashMap::from([(
+            "content_scan".to_string(),
+            ModuleResult::safe_analyzed("content_scan", "content", Pillar::Content, "checked", 1),
+        )]);
+        let config = VerdictConfig::default();
+        session.error_reason = Some("connection closed".to_string());
+        let baseline =
+            aggregate_verdict_with_session(Some(&session), session.id, &results, &config);
+        assert_eq!(
+            baseline.inspection_coverage,
+            vigilyx_core::security::InspectionCoverage::Complete
+        );
+        session.error_reason = Some("inspection:protocol_anomaly:1".to_string());
+        let verdict = aggregate_verdict_with_session(Some(&session), session.id, &results, &config);
+        assert_eq!(
+            verdict.inspection_coverage,
+            vigilyx_core::security::InspectionCoverage::Limited
+        );
+        assert_eq!(verdict.threat_level, baseline.threat_level);
+        assert!(
+            verdict
+                .coverage_reasons
+                .iter()
+                .any(|reason| reason == "inspection_incomplete")
         );
     }
 
@@ -1940,6 +1999,8 @@ mod tests {
             is_encrypted: false,
             truncated: false,
             dropped_attachments: 0,
+            smime_parts: Default::default(),
+            decoded_body_truncated: false,
             links_truncated: false,
             link_index: std::collections::HashSet::new(),
             smtp_dialog: vec![],
@@ -1963,10 +2024,12 @@ mod tests {
         result
     }
 
-    /// A scored intent-model hit enters fusion: alone, next to clean modules,
-    /// it requires Medium review without treating the model score as probability.
+    /// A scored intent-model hit stays Safe when all non-semantic modules are
+    /// clean (preventing solo-model false positives on benign corporate mail),
+    /// and elevates to Medium review once corroborated by an independent
+    /// non-semantic risk/lure signal.
     #[test]
-    fn scored_intent_model_hit_alone_requires_medium_review() {
+    fn scored_intent_model_hit_requires_corroboration_for_medium_review() {
         init_test_scenario_patterns();
         let session = make_session(
             "季度会议安排",
@@ -1978,8 +2041,8 @@ mod tests {
             make_result_with_confidence(
                 "semantic_scan",
                 Pillar::Semantic,
-                0.40,
-                0.55,
+                0.78,
+                0.80,
                 vec![crate::semantic::INTENT_MODEL_CATEGORY],
             ),
         )]);
@@ -1994,21 +2057,48 @@ mod tests {
                 ModuleResult::safe_analyzed(module, module, pillar, "clean", 1),
             );
         }
-        let verdict = aggregate_verdict_with_session(
+        let solo_verdict = aggregate_verdict_with_session(
             Some(&session),
             Uuid::new_v4(),
             &results,
             &VerdictConfig::default(),
         );
         assert_eq!(
-            verdict.threat_level,
-            ThreatLevel::Medium,
-            "risk {:?}: {}",
-            verdict
+            solo_verdict.threat_level,
+            ThreatLevel::Safe,
+            "solo semantic_intent_model without corroboration must stay Safe (risk {:?}): {}",
+            solo_verdict
                 .fusion_details
                 .as_ref()
                 .map(|details| details.risk_single),
-            verdict.summary
+            solo_verdict.summary
+        );
+
+        results.insert(
+            "content_scan".to_string(),
+            make_result_with_confidence(
+                "content_scan",
+                Pillar::Content,
+                0.28,
+                0.70,
+                vec!["generic_lure_observed"],
+            ),
+        );
+        let corroborated_verdict = aggregate_verdict_with_session(
+            Some(&session),
+            Uuid::new_v4(),
+            &results,
+            &VerdictConfig::default(),
+        );
+        assert_eq!(
+            corroborated_verdict.threat_level,
+            ThreatLevel::Medium,
+            "corroborated semantic_intent_model must require Medium review (risk {:?}): {}",
+            corroborated_verdict
+                .fusion_details
+                .as_ref()
+                .map(|details| details.risk_single),
+            corroborated_verdict.summary
         );
     }
 

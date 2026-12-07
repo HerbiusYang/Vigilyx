@@ -33,6 +33,30 @@ fn test_scan_text_clean_content() {
 }
 
 #[test]
+fn total_byte_limit_marks_partial_results_at_utf8_boundaries() {
+    let text = "Office\n采购";
+    for limit in 0..=text.len() + 1 {
+        let result = super::scan_text_with_limit(text, limit);
+        assert_eq!(result.truncated, limit < text.len());
+        assert!(result.is_empty());
+    }
+}
+
+#[test]
+fn plain_ascii_normalization_borrows_only_after_entity_decoding() {
+    use std::borrow::Cow;
+
+    let plain = "Office minutes\t2026\r\n";
+    assert!(matches!(normalize_for_dlp(plain), Cow::Borrowed(s) if s == plain));
+    assert_eq!(normalize_for_dlp("R&amp;D"), "R&D");
+    for byte in 0u8..=127 {
+        let s = char::from(byte).to_string();
+        let kept = matches!(byte, 9 | 10 | 13 | 32..=127);
+        assert_eq!(normalize_for_dlp(&s), if kept { s.as_str() } else { "" });
+    }
+}
+
+#[test]
 fn test_credit_card_luhn_valid() {
     assert!(luhn_check("4111111111111111"));
 }

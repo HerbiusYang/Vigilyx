@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import type { EmailSession, Protocol, SessionStatus, ApiResponse, PaginatedResponse, SessionCountResponse } from '../../types'
 import { decodeMimeWord } from '../../utils/mime'
-import { formatBytes, formatDate, getRelativeTime, getServerNowMs, isEncryptedPort } from '../../utils/format'
+import { formatBytes, formatDate, getRelativeTime, getServerNowMs, isOpaqueTlsCapture, sessionTransportTls } from '../../utils/format'
 import { apiFetch } from '../../utils/api'
 import { EVENTS } from '../../utils/events'
 import { getSensitiveSetting } from '../../utils/sensitiveStorage'
@@ -289,7 +289,7 @@ const THREAT_LEVEL_KEYS: Record<string, string> = {
 
 const EmailCard = React.memo(({ session, detailHref, privacyEnabled }: { session: EmailSession; detailHref: string; privacyEnabled: boolean }) => {
   const { t } = useTranslation()
-  const isEncrypted = session.content?.is_encrypted || isEncryptedPort(session.server_port)
+  const opaqueCapture = isOpaqueTlsCapture(session)
   const hasContent = session.content?.body_text || session.content?.body_html
   const attachmentCount = session.content?.attachments?.length || 0
   const linkCount = session.content?.links?.length || 0
@@ -297,20 +297,20 @@ const EmailCard = React.memo(({ session, detailHref, privacyEnabled }: { session
   const decodedSubject = decodeMimeWord(session.subject)
   const subjectLabel = getEmailListSubject(
     decodedSubject,
-    isEncrypted,
+    opaqueCapture,
     t('emailSecurity.noSubject'),
     t('emailSecurity.encrypted'),
     privacyEnabled,
   )
 
   return (
-    <div className={`email-card ${isEncrypted ? 'encrypted' : ''}`}>
+    <div className={`email-card ${opaqueCapture ? 'encrypted' : ''}`}>
       <div className="email-card-header">
         <div className="email-card-badges">
           <span className={`protocol-badge ${session.protocol.toLowerCase()}`}>
             {session.protocol}
           </span>
-          {isEncrypted && (
+          {sessionTransportTls(session) && (
             <span className="encrypted-badge" title={t('emailSecurity.encryptedTransmission')}>
               TLS
             </span>
@@ -361,7 +361,7 @@ const EmailCard = React.memo(({ session, detailHref, privacyEnabled }: { session
         )}
       </div>
 
-      {!isEncrypted && hasContent && (
+      {!opaqueCapture && hasContent && (
         <div className="email-card-preview">
           {session.content?.body_text?.slice(0, 150) ||
            session.content?.body_html?.replace(/<[^>]*>/g, '').slice(0, 150)}
@@ -397,7 +397,7 @@ const EmailCard = React.memo(({ session, detailHref, privacyEnabled }: { session
         </div>
 
         <div className="cell-actions">
-          {!isEncrypted ? (
+          {!opaqueCapture ? (
             <Link to={detailHref} className="email-card-action">
               {t('emailSecurity.viewDetails')}
             </Link>
@@ -406,10 +406,10 @@ const EmailCard = React.memo(({ session, detailHref, privacyEnabled }: { session
               {t('emailSecurity.encryptedShort')}
             </span>
           )}
-          <RescanButton sessionId={session.id} disabled={isEncrypted} />
+          <RescanButton sessionId={session.id} disabled={opaqueCapture} />
           <WhitelistButton
             sessionId={session.id}
-            disabled={isEncrypted}
+            disabled={opaqueCapture}
           />
         </div>
       </div>
@@ -554,12 +554,12 @@ export const WhitelistButton = ({
 
 const EmailRow = React.memo(({ session, detailHref, privacyEnabled }: { session: EmailSession; detailHref: string; privacyEnabled: boolean }) => {
   const { t } = useTranslation()
-  const isEncrypted = session.content?.is_encrypted || isEncryptedPort(session.server_port)
+  const opaqueCapture = isOpaqueTlsCapture(session)
   const attachmentCount = session.content?.attachments?.length || 0
   const decodedSubject = decodeMimeWord(session.subject)
   const subjectLabel = getEmailListSubject(
     decodedSubject,
-    isEncrypted,
+    opaqueCapture,
     t('emailSecurity.noSubject'),
     t('emailSecurity.encrypted'),
     privacyEnabled,
@@ -572,13 +572,13 @@ const EmailRow = React.memo(({ session, detailHref, privacyEnabled }: { session:
 
   return (
     <tr
-      className={`clickable-row ${isEncrypted ? 'encrypted-row' : ''}`}
+      className={`clickable-row ${opaqueCapture ? 'encrypted-row' : ''}`}
       onClick={(e) => {
         // Do not intercept button or link clicks
         if ((e.target as HTMLElement).closest('a, button')) return
-        if (!isEncrypted) navigate(detailHref)
+        if (!opaqueCapture) navigate(detailHref)
       }}
-      style={{ cursor: isEncrypted ? 'default' : 'pointer' }}
+      style={{ cursor: opaqueCapture ? 'default' : 'pointer' }}
     >
       <td>
         <div className="cell-badges">
@@ -586,7 +586,7 @@ const EmailRow = React.memo(({ session, detailHref, privacyEnabled }: { session:
           <span className={`protocol-badge ${session.protocol.toLowerCase()}`}>
             {session.protocol}
           </span>
-          {isEncrypted && <span className="encrypted-badge small">TLS</span>}
+          {sessionTransportTls(session) && <span className="encrypted-badge small">TLS</span>}
           {session.auth_info && (
             <span className={`auth-badge small ${session.auth_info.auth_success === true ? 'success' : session.auth_info.auth_success === false ? 'failed' : ''}`}
               title={`${session.auth_info.auth_method}${session.auth_info.username ? ': ' + session.auth_info.username : ''}`}>
@@ -632,17 +632,17 @@ const EmailRow = React.memo(({ session, detailHref, privacyEnabled }: { session:
       </td>
       <td>
         <div className="cell-actions">
-          {!isEncrypted ? (
+          {!opaqueCapture ? (
             <Link to={detailHref} className="table-action">
               {t('emailSecurity.details')}
             </Link>
           ) : (
             <span className="table-action disabled">{t('emailSecurity.encryptedShort')}</span>
           )}
-          <RescanButton sessionId={session.id} disabled={isEncrypted} />
+          <RescanButton sessionId={session.id} disabled={opaqueCapture} />
           <WhitelistButton
             sessionId={session.id}
-            disabled={isEncrypted}
+            disabled={opaqueCapture}
           />
         </div>
       </td>
@@ -1113,7 +1113,7 @@ export default function TrafficList() {
   // ========================================
 
   const isEmailFullyRestored = useCallback((session: EmailSession): boolean => {
-    if (session.content?.is_encrypted || isEncryptedPort(session.server_port)) return false
+    if (isOpaqueTlsCapture(session)) return false
     return session.content?.is_complete === true
   }, [])
 

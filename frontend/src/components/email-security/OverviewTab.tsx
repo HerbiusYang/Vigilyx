@@ -1,6 +1,8 @@
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { SecurityStats, EngineStatus, ModuleMetadata } from '../../types'
-import { formatDurationMs } from '../../utils/format'
+import type { ApiResponse, SecurityStats, EngineStatus, ModuleMetadata, SemanticModelEvent, SemanticModelOverview } from '../../types'
+import { formatDurationMs, formatTime } from '../../utils/format'
+import { apiFetch } from '../../utils/api'
 import { MODULE_NAME_KEYS } from './moduleI18n'
 
 const THREAT_LEVEL_KEYS = ['safe', 'low', 'medium', 'high', 'critical'] as const
@@ -16,6 +18,128 @@ interface OverviewTabProps {
   stats: SecurityStats | null
   engineStatus: EngineStatus | null
   modules: ModuleMetadata[]
+}
+
+const SEMANTIC_EVENT_STATUS_KEYS: Record<string, string> = {
+  ok: 'emailSecurity.semanticModelStatusOk',
+  busy: 'emailSecurity.semanticModelStatusBusy',
+  timeout: 'emailSecurity.semanticModelStatusTimeout',
+  error: 'emailSecurity.semanticModelStatusError',
+}
+
+function semanticEventColor(event: SemanticModelEvent): string {
+  if (event.flagged === true) return '#f97316'
+  if (event.status === 'ok') return '#22c55e'
+  if (event.status === 'busy' || event.status === 'timeout') return '#eab308'
+  return '#94a3b8'
+}
+
+function SemanticModelCard() {
+  const { t } = useTranslation()
+  const [model, setModel] = useState<SemanticModelOverview | null>(null)
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      try {
+        const response = await apiFetch('/api/security/semantic-model')
+        if (!response) return
+        const payload: ApiResponse<SemanticModelOverview> = await response.json()
+        if (active && payload.success && payload.data) setModel(payload.data)
+      } catch (error) {
+        console.error('Failed to fetch semantic model status:', error)
+      } finally {
+        if (active) setLoading(false)
+      }
+    }
+    void load()
+    const interval = window.setInterval(load, 15000)
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [])
+
+  const events = model?.events ?? []
+  const enabled = model?.enabled === true
+  const statusColor = enabled ? '#22c55e' : '#94a3b8'
+  const formatScore = (value: number | null | undefined) => (
+    value == null ? '—' : `${Math.round(value * 100)}%`
+  )
+  const eventStatus = (status: string) => {
+    const key = SEMANTIC_EVENT_STATUS_KEYS[status]
+    return key ? t(key) : status
+  }
+
+  return (
+    <div className="sec-card sec-semantic-model-card">
+      <div className="sec-card-title sec-semantic-model-header">
+        <div>
+          <h3>{t('emailSecurity.semanticModelTitle')}</h3>
+          <p>{t('emailSecurity.semanticModelDescription')}</p>
+        </div>
+        <span className="sec-semantic-model-status" style={{ color: statusColor }}>
+          <span className="sec-semantic-model-status-dot" style={{ backgroundColor: statusColor }} />
+          {loading ? t('emailSecurity.semanticModelLoading') : enabled ? t('emailSecurity.semanticModelEnabled') : t('emailSecurity.semanticModelUnavailable')}
+        </span>
+      </div>
+
+      <div className="sec-semantic-model-meta">
+        <div>
+          <span>{t('emailSecurity.semanticModelVersion')}</span>
+          <strong>{model?.model_version || t('emailSecurity.semanticModelUnknown')}</strong>
+        </div>
+        <div>
+          <span>{t('emailSecurity.semanticModelMode')}</span>
+          <strong>{model?.mode || t('emailSecurity.semanticModelUnknown')}</strong>
+        </div>
+        <div>
+          <span>{t('emailSecurity.semanticModelThreshold')}</span>
+          <strong>{formatScore(model?.threshold)}</strong>
+        </div>
+        <div>
+          <span>{t('emailSecurity.semanticModelEvents')}</span>
+          <strong>{events.length}</strong>
+        </div>
+      </div>
+
+      {events.length === 0 ? (
+        <div className="sec-semantic-model-empty">
+          {loading ? t('emailSecurity.semanticModelLoadingEvents') : t('emailSecurity.semanticModelNoEvents')}
+        </div>
+      ) : (
+        <div className="sec-semantic-event-list">
+          {events.slice(0, 8).map(event => {
+            const color = semanticEventColor(event)
+            return (
+              <div className="sec-semantic-event" key={`${event.session_id}-${event.analyzed_at}`}>
+                <span className="sec-semantic-event-dot" style={{ backgroundColor: color }} />
+                <div className="sec-semantic-event-main">
+                  <div className="sec-semantic-event-title">
+                    <strong>{event.subject || t('emailSecurity.semanticModelUntitled')}</strong>
+                    <span style={{ color }}>{eventStatus(event.status)}</span>
+                    {event.flagged === true && <span className="sec-semantic-event-flag">{t('emailSecurity.semanticModelFlagged')}</span>}
+                  </div>
+                  <div className="sec-semantic-event-detail">
+                    <span>{event.mail_from || t('emailSecurity.semanticModelUnknownSender')}</span>
+                    <span>{formatTime(event.analyzed_at)}</span>
+                    {event.model_version && <span className="sec-mono">v{event.model_version}</span>}
+                  </div>
+                  {event.reason && <div className="sec-semantic-event-reason">{event.reason}</div>}
+                </div>
+                <div className="sec-semantic-event-score">
+                  <strong>{formatScore(event.score)}</strong>
+                  {event.threshold != null && <span>/{formatScore(event.threshold)}</span>}
+                  {event.inference_ms != null && <small>{event.inference_ms} ms</small>}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export default function OverviewTab({ stats, engineStatus }: OverviewTabProps) {
@@ -74,6 +198,8 @@ export default function OverviewTab({ stats, engineStatus }: OverviewTabProps) {
           </div>
         </div>
       </div>
+
+      <SemanticModelCard />
 
       {/* Threat-level distribution - bar chart */}
       <div className="sec-card sec-threat-distribution-card">

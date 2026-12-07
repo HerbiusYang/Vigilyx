@@ -702,13 +702,6 @@ fn default_modules() -> Vec<ModuleConfig> {
             condition: None,
         },
         ModuleConfig {
-            id: "toad_detect".into(),
-            enabled: true,
-            mode: RunMode::Builtin,
-            config: serde_json::Value::Null,
-            condition: None,
-        },
-        ModuleConfig {
             id: "semantic_scan".into(),
             enabled: true,
             mode: RunMode::Builtin,
@@ -717,6 +710,13 @@ fn default_modules() -> Vec<ModuleConfig> {
         },
         ModuleConfig {
             id: "domain_verify".into(),
+            enabled: true,
+            mode: RunMode::Builtin,
+            config: serde_json::Value::Null,
+            condition: None,
+        },
+        ModuleConfig {
+            id: "domain_impersonation".into(),
             enabled: true,
             mode: RunMode::Builtin,
             config: serde_json::Value::Null,
@@ -788,7 +788,6 @@ mod tests {
         "aitm_detect",
         "rmm_detect",
         "prompt_injection_scan",
-        "toad_detect",
     ];
 
     fn module_index(config: &PipelineConfig, id: &str) -> usize {

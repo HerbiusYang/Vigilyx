@@ -66,8 +66,8 @@ impl VigilDb {
             .await?;
 
         let entries: Vec<AuditLogEntry> = sqlx::query_as(
-            "SELECT id, timestamp, operator, operation, resource_type, resource_id, detail, ip_address \
-             FROM audit_logs ORDER BY timestamp DESC LIMIT $1 OFFSET $2",
+            "SELECT id::bigint AS id, timestamp, operator, operation, resource_type, resource_id, detail, ip_address \
+             FROM audit_logs ORDER BY timestamp DESC, audit_logs.id DESC LIMIT $1 OFFSET $2",
         )
         .bind(limit as i64)
         .bind(offset as i64)
@@ -108,8 +108,8 @@ impl VigilDb {
             .await?;
 
         let entries: Vec<LoginHistoryEntry> = sqlx::query_as(
-            "SELECT id, timestamp, username, success, ip_address, reason \
-             FROM login_history ORDER BY timestamp DESC LIMIT $1 OFFSET $2",
+            "SELECT id::bigint AS id, timestamp, username, success, ip_address, reason \
+             FROM login_history ORDER BY timestamp DESC, login_history.id DESC LIMIT $1 OFFSET $2",
         )
         .bind(limit as i64)
         .bind(offset as i64)

@@ -118,7 +118,7 @@ Mail client / upstream MTA
 ### Features
 
 - **Dual Mode**: passive mirror mode or inline MTA proxy mode
-- **MTA Proxy**: inbound SMTP relay for local domains, TLS support, a configurable inline-decision timeout (8 seconds by default), and configurable fail-open or fail-closed behavior
+- **MTA Proxy**: inbound SMTP relay for local domains, TLS support, a configurable deadline for the full configured inspection (8 seconds by default), and temporary SMTP failure when a required check cannot complete
 - **Passive Capture**: libpcap-based SMTP reconstruction without mail-server integration; POP3/IMAP currently provide protocol metadata and coverage signals, not reconstructed mail-content analysis. In standard Compose, configure HTTP capture through the UI/API; the default Webmail server list is empty
 - **Configurable Detection Pipeline**: the compiled default currently defines 29 configured entries, including the final `verdict` stage and entries that remain inert unless their optional service or explicit opt-in is available; runtime aggregation defaults to `clustered_ds_v2`, and historical D-S configuration names normalize to it
 - **Threat Intel**: OTX, VirusTotal, and AbuseIPDB with a local IOC cache
@@ -489,10 +489,9 @@ Environment-level settings and deployment secrets live in `deploy/docker/.env`. 
 | `AI_ENABLED` | No | `false` | Allow `vigilyx` and the active engine to call AI; `deploy.sh` starts AI on backend/data-plane deployments when enabled, while `--frontend` preserves its current state; direct Compose use also needs the `ai` profile |
 | `VIGILYX_MODE` | No | empty | Lock the UI mode and select the active data-plane topology for `deploy.sh` (`mirror` or `mta`) |
 | `MTA_LOCAL_DOMAINS` | MTA | -- | Comma-separated local recipient domains accepted by the MTA |
-| `MTA_DOWNSTREAM_HOST` | MTA | `127.0.0.1` | Downstream MTA address; set the actual reachable relay host for deployment |
+| `MTA_DOWNSTREAM_HOST` | MTA | — | Reachable downstream relay host |
 | `MTA_DOWNSTREAM_PORT` | MTA | `25` | Downstream MTA SMTP port |
-| `MTA_INLINE_TIMEOUT_SECS` | MTA | `8` | Inline verdict timeout |
-| `MTA_FAIL_OPEN` | MTA | `false` | Attempt relay after engine failure (`true`, still subject to outbound DLP) or return SMTP 451 (`false`) |
+| `MTA_INLINE_TIMEOUT_SECS` | MTA | `8` | Deadline for the configured detection graph and verdict storage |
 | `RUST_LOG` | No | `info` | Log level; never use `debug` in production |
 
 Full variable list: see [`.env.example`](deploy/docker/.env.example).

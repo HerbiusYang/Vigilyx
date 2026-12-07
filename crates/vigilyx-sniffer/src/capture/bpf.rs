@@ -4,13 +4,18 @@
 
 use vigilyx_core::Config;
 
-/// BuildPerformance notesof BPF handler
-///
-/// Performance notesstrategy:
-/// 1. Use dst port prioritymatchclient of connection
-/// 2. Add TCP flags,hops ACK packet (data)
-/// 3. Use portrange BPF (if Portcontiguous)
-pub(super) fn build_bpf_filter(config: &Config) -> String {
+/// Match the same configured traffic on Ethernet trunks and access ports.
+pub(super) fn build_bpf_filter(config: &Config, linktype: pcap::Linktype) -> String {
+    let traffic = traffic_filter(config);
+    if linktype != pcap::Linktype::ETHERNET {
+        return traffic;
+    }
+    // Each libpcap `vlan` changes the decoding offsets for the rest of the
+    // expression. Nest the next tag after testing the current depth.
+    format!("({traffic}) or (vlan and (({traffic}) or (vlan and ({traffic}))))")
+}
+
+fn traffic_filter(config: &Config) -> String {
     // emailPort (SMTP/POP3/IMAP)
     let mut mail_ports: Vec<u16> = Vec::new();
     mail_ports.extend(&config.smtp_ports);

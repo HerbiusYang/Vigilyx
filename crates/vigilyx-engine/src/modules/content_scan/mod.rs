@@ -288,6 +288,7 @@ fn fold_traditional_chinese(ch: char) -> char {
 /// 单字映射 + 多字序列映射 (键长限定 2..=3, 覆盖现有全部种子条目)。
 #[derive(Default)]
 struct ZhVariantFold {
+    has_ascii_source: bool,
     chars: HashMap<char, char>,
     seqs2: HashMap<(char, char), String>,
     seqs3: HashMap<(char, char, char), String>,
@@ -335,6 +336,12 @@ impl ZhVariantFold {
                 add_entry(from, to);
             }
         }
+        fold.has_ascii_source = fold.chars.keys().any(char::is_ascii)
+            || fold.seqs2.keys().any(|(a, b)| a.is_ascii() && b.is_ascii())
+            || fold
+                .seqs3
+                .keys()
+                .any(|(a, b, c)| a.is_ascii() && b.is_ascii() && c.is_ascii());
         fold
     }
 
@@ -459,6 +466,12 @@ pub(crate) fn is_invisible_format_char(c: char) -> bool {
 /// script behavior.
 /// Prevents zero-width, full-width, separator, and mixed-script keyword evasion.
 pub(crate) fn normalize_text(text: &str) -> String {
+    let fold = zh_variant_fold();
+    // NFKD/NFC and the built-in character folds are identities on ASCII.
+    // Custom mappings still apply, including sequences beginning with ASCII.
+    if !fold.has_ascii_source && text.is_ascii() {
+        return text.to_owned();
+    }
     let stage: String = text
         .nfkd()
         .map(fold_common_confusable)
@@ -470,7 +483,7 @@ pub(crate) fn normalize_text(text: &str) -> String {
     // removed.  This keeps Korean keyword seeds byte/character compatible.
     let recomposed: String = stage.nfc().collect();
     // 不可见字符已剔除后再做变体折叠, 零宽插入的拆字 (马\u{200B}扁) 也能拼回。
-    apply_zh_variant_folds(&recomposed, &zh_variant_fold())
+    apply_zh_variant_folds(&recomposed, &fold)
 }
 
 /// body 关键词扫描的单段窗口 (B3): 头/中/尾各 512 KiB, 与 NLP 三段采样对齐。
@@ -1135,64 +1148,26 @@ fn is_cjk_character(ch: char) -> bool {
 ///
 /// O(n) implementation (B3): the previous per-character backward/forward
 /// `find` scan was O(n²) on inputs with long non-alphanumeric runs (e.g.
-/// hundreds of KB of whitespace), a self-contained CPU bomb. Prev/next
-/// visible characters are precomputed with one forward and one reverse pass.
+/// hundreds of KB of whitespace). Track the output boundary of the previous
+/// CJK character; any intervening ASCII alphanumeric run occupies one byte per
+/// character. This needs no per-character index arrays.
 pub(super) fn compact_detection_view(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut prev_visible: Vec<Option<usize>> = vec![None; chars.len()];
-    let mut last: Option<usize> = None;
-    for (index, ch) in chars.iter().copied().enumerate() {
-        prev_visible[index] = last;
-        if ch.is_alphanumeric() {
-            last = Some(index);
-        }
-    }
-    let mut next_visible: Vec<Option<usize>> = vec![None; chars.len()];
-    let mut next: Option<usize> = None;
-    for index in (0..chars.len()).rev() {
-        next_visible[index] = next;
-        if chars[index].is_alphanumeric() {
-            next = Some(index);
-        }
-    }
-
-    let mut hidden_separator = vec![false; chars.len()];
-    for index in 0..chars.len() {
-        if !chars[index].is_ascii_alphanumeric()
-            || !prev_visible[index].is_some_and(|prev| is_cjk_character(chars[prev]))
-        {
-            continue;
-        }
-
-        let mut run_len = 1usize;
-        let mut cursor = next_visible[index];
-        while let Some(next_index) = cursor {
-            if !chars[next_index].is_ascii_alphanumeric() {
-                break;
-            }
-            run_len += 1;
-            cursor = next_visible[next_index];
-        }
-
-        if run_len <= 2 && cursor.is_some_and(|next_index| is_cjk_character(chars[next_index])) {
-            hidden_separator[index] = true;
-            let mut run_cursor = next_visible[index];
-            while let Some(run_index) = run_cursor {
-                if !chars[run_index].is_ascii_alphanumeric() {
-                    break;
-                }
-                hidden_separator[run_index] = true;
-                run_cursor = next_visible[run_index];
-            }
-        }
-    }
-
     let mut compact = String::with_capacity(text.len());
-    for (index, ch) in chars.iter().copied().enumerate() {
-        if !ch.is_alphanumeric() || hidden_separator[index] {
+    let mut previous_cjk_end = None;
+    for ch in text.chars().filter(|ch| ch.is_alphanumeric()) {
+        if ch.is_ascii() {
+            compact.push(ch);
             continue;
+        }
+        let cjk = is_cjk_character(ch);
+        if cjk
+            && let Some(end) = previous_cjk_end
+            && (1..=2).contains(&(compact.len() - end))
+        {
+            compact.truncate(end);
         }
         compact.push(ch);
+        previous_cjk_end = cjk.then_some(compact.len());
     }
     compact
 }
@@ -1233,14 +1208,12 @@ pub(crate) fn has_explicit_payment_change_redirect(text: &str) -> bool {
 /// would manufacture matches by joining unrelated words, so this gate is
 /// intentionally stricter than the CJK path.
 fn looks_like_letter_spaced_latin(text: &str) -> bool {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.len() < 6 {
-        return false;
-    }
+    let mut token_count = 0usize;
     let mut single_ascii_letters = 0usize;
     let mut longest_run = 0usize;
     let mut current_run = 0usize;
-    for token in &tokens {
+    for token in text.split_whitespace() {
+        token_count += 1;
         if token.len() == 1 && token.as_bytes()[0].is_ascii_alphabetic() {
             single_ascii_letters += 1;
             current_run += 1;
@@ -1253,9 +1226,7 @@ fn looks_like_letter_spaced_latin(text: &str) -> bool {
     // Allow ordinary lead-in words such as “Dear User” while requiring a
     // genuine per-letter run.  The run/ratio gates keep normal prose and
     // acronym-heavy business mail out of the Latin compact path.
-    single_ascii_letters >= 10
-        && longest_run >= 6
-        && single_ascii_letters * 100 / tokens.len() >= 25
+    single_ascii_letters >= 10 && longest_run >= 6 && single_ascii_letters * 100 / token_count >= 25
 }
 
 pub(super) fn scan_text(
@@ -1270,6 +1241,9 @@ pub(super) fn scan_text(
     let mut score: f64 = 0.0;
     // B3: 超长 body 三段窗口采样 (头/中/尾各 512 KiB), 扫描成本钉死在 ~1.5MB
     let windowed = windowed_body_view(text);
+    if matches!(windowed, std::borrow::Cow::Owned(_)) {
+        categories.push("scan_incomplete".to_string());
+    }
     let text: &str = &windowed;
     // NFKC: ->, -> Standard, prevent Unicode
     let text_lower = normalize_text(&text.to_lowercase());
@@ -1277,25 +1251,22 @@ pub(super) fn scan_text(
     // Compact second-pass view: per-character spacing breaks direct substring
     // matching, while CSS-hidden short ASCII runs can sit between CJK chars.
     // Latin compaction is enabled only for a strongly letter-spaced shape.
-    let compact_text: Option<String> = {
-        let chars: Vec<char> = text_lower.chars().collect();
-        let has_spacing = chars.iter().any(|ch| ch.is_whitespace());
-        let has_cjk_hidden_separator = chars.windows(3).any(|window| {
-            is_cjk_character(window[0])
-                && window[1].is_ascii_alphanumeric()
-                && is_cjk_character(window[2])
-        }) || chars.windows(4).any(|window| {
-            is_cjk_character(window[0])
-                && window[1].is_ascii_alphanumeric()
-                && window[2].is_ascii_alphanumeric()
-                && is_cjk_character(window[3])
-        });
-        if has_spacing || has_cjk_hidden_separator {
-            Some(compact_detection_view(&text_lower))
-        } else {
-            None
-        }
+    let has_compact_separators = text_lower.chars().any(char::is_whitespace) || {
+        let mut after_cjk = None;
+        text_lower.chars().any(|ch| {
+            if is_cjk_character(ch) {
+                let found = matches!(after_cjk, Some(1 | 2));
+                after_cjk = Some(0);
+                found
+            } else {
+                after_cjk = after_cjk
+                    .filter(|n| *n < 2 && ch.is_ascii_alphanumeric())
+                    .map(|n| n + 1);
+                false
+            }
+        })
     };
+    let compact_text = has_compact_separators.then(|| compact_detection_view(&text_lower));
     let allow_latin_compact = looks_like_letter_spaced_latin(&text_lower);
 
     // B3: 关键词命中用 Aho-Corasick 自动机一遍扫描 (O(haystack + matches)),
@@ -1364,6 +1335,7 @@ pub(super) fn scan_text(
     // as strong BEC evidence.
     // wall-clock 预算自查点: 超预算返回已累积 partial 分数
     if scan_started.elapsed() > SCAN_TIME_BUDGET {
+        categories.push("scan_incomplete".to_string());
         return score;
     }
     let mut bec_hits: Vec<String> = bec_set.find_hits(&text_lower);
@@ -1407,6 +1379,7 @@ pub(super) fn scan_text(
 
     // wall-clock 预算自查点: 超预算返回已累积 partial 分数
     if scan_started.elapsed() > SCAN_TIME_BUDGET {
+        categories.push("scan_incomplete".to_string());
         return score;
     }
 
@@ -1932,6 +1905,30 @@ impl SecurityModule for ContentScanModule {
 
     async fn analyze(&self, ctx: &SecurityContext) -> Result<ModuleResult, EngineError> {
         let start = Instant::now();
+        let content = &ctx.session.content;
+        // A retry cannot recover bytes already dropped at the MIME decoder's
+        // fixed cap. Other modules still receive the original session and AV
+        // receives the entire EML. Older records without this explicit signal
+        // continue through the normal scanner.
+        if content.decoded_body_truncated {
+            let retained = content.body_text.as_deref().map_or(0, str::len)
+                + content.body_html.as_deref().map_or(0, str::len);
+            let mut result = ModuleResult::not_applicable(
+                &self.meta.id,
+                &self.meta.name,
+                self.meta.pillar,
+                "",
+                start.elapsed().as_millis() as u64,
+            );
+            result.categories.push("scan_incomplete".to_string());
+            result.mark_inspection_incomplete("MIME decoded-body budget exhausted");
+            result.details = serde_json::json!({
+                "execution_status": "incomplete",
+                "reason": "decoded_body_budget_exhausted",
+                "retained_body_bytes": retained,
+            });
+            return Ok(result);
+        }
         let mut evidence = Vec::new();
         let mut categories = Vec::new();
         let mut qualified_compounds = Vec::new();
@@ -2296,7 +2293,11 @@ impl SecurityModule for ContentScanModule {
                     | "gateway_spam_classified"
             )
         });
+        let scan_incomplete = categories
+            .iter()
+            .any(|category| category == "scan_incomplete");
         if threat_level == ThreatLevel::Safe
+            && !scan_incomplete
             && !dlp_only
             && !has_image_layout_observation
             && !has_content_observation
@@ -2317,7 +2318,7 @@ impl SecurityModule for ContentScanModule {
             return Ok(result);
         }
 
-        Ok(ModuleResult {
+        let mut result = ModuleResult {
             module_id: self.meta.id.clone(),
             module_name: self.meta.name.clone(),
             pillar: self.meta.pillar,
@@ -2347,7 +2348,12 @@ impl SecurityModule for ContentScanModule {
             analyzed_at: Utc::now(),
             bpa: None,
             engine_id: None,
-        })
+        };
+        if scan_incomplete {
+            result.mark_inspection_incomplete("body keyword scan exceeded its inspection budget");
+            result.details["execution_status"] = serde_json::json!("incomplete");
+        }
+        Ok(result)
     }
 }
 

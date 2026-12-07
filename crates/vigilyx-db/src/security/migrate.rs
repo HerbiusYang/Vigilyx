@@ -614,7 +614,13 @@ impl VigilDb {
                 release_rescan_verdict_id TEXT,
                 release_rescan_threat_level TEXT,
                 release_rescan_content_sha256 TEXT,
-                release_rescan_completed_at TEXT
+                release_rescan_completed_at TEXT,
+                release_rescan_inspection_complete BOOLEAN,
+                release_claimed_at TIMESTAMPTZ,
+                release_delivery_started_at TIMESTAMPTZ,
+                retention_renewed_at TIMESTAMPTZ,
+                recipient_hold_reason TEXT,
+                delivery_custody BOOLEAN NOT NULL DEFAULT FALSE
             )
             "#,
         )
@@ -637,9 +643,28 @@ impl VigilDb {
             "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS release_rescan_threat_level TEXT",
             "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS release_rescan_content_sha256 TEXT",
             "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS release_rescan_completed_at TEXT",
+            "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS release_rescan_inspection_complete BOOLEAN",
+            "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS retention_renewed_at TIMESTAMPTZ",
+            "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS release_claimed_at TIMESTAMPTZ",
+            "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS release_delivery_started_at TIMESTAMPTZ",
+            "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS recipient_hold_reason TEXT",
+            "ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS delivery_custody BOOLEAN NOT NULL DEFAULT FALSE",
         ] {
             sqlx::query(statement).execute(&self.pool).await?;
         }
+
+        // Early 0.9.5 rows stored only the gateway-generated SMTP evidence.
+        // Preserve them at any release phase, including an interrupted scan.
+        sqlx::query(
+            "UPDATE quarantine SET delivery_custody = TRUE,
+                recipient_hold_reason = CASE WHEN reason LIKE 'Downstream RCPT responses in envelope order:%'
+                                             THEN reason ELSE recipient_hold_reason END
+             WHERE NOT delivery_custody AND status <> 'released' AND (
+               reason LIKE 'Downstream RCPT responses in envelope order: [%]. No DATA was sent. Correct downstream recipient routing before release.' OR
+               reason = 'Downstream delivery acknowledgement missing. Confirm delivery before releasing this original.')",
+        )
+        .execute(&self.pool)
+        .await?;
 
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_quarantine_status_created
@@ -1010,6 +1035,8 @@ impl VigilDb {
         for statement in [
             "ALTER TABLE email_delivery_hops ADD COLUMN IF NOT EXISTS smtp_security_rejected BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE email_delivery_hops ADD COLUMN IF NOT EXISTS smtp_security_rejection_metadata_ready BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE email_delivery_hops ADD COLUMN IF NOT EXISTS terminal_rcpt_rejected BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE email_delivery_hops ADD COLUMN IF NOT EXISTS outbound_capture_incomplete BOOLEAN NOT NULL DEFAULT FALSE",
         ] {
             sqlx::query(statement).execute(&self.pool).await?;
         }
@@ -1403,10 +1430,8 @@ impl VigilDb {
             .await?;
         }
 
-        // Migration #129: privacy projection is now a non-disableable system
-        // invariant. Normalize legacy installations whose persisted policy
-        // still says `enabled=false` so backups, support tooling, and older
-        // readers cannot mistake stale configuration for the live policy.
+        // Migration #129: seed the default `privacy_policy` row when absent
+        // without overwriting an administrator's persisted database choice.
         let privacy_policy_enforcement_needed: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS (SELECT 1 FROM schema_migrations \
              WHERE version = '129_enforce_privacy_policy')",
@@ -1416,15 +1441,14 @@ impl VigilDb {
         if privacy_policy_enforcement_needed {
             sqlx::query(
                 "INSERT INTO config (key, value) VALUES ('privacy_policy', '{\"enabled\":true}') \
-                 ON CONFLICT (key) DO UPDATE \
-                 SET value = jsonb_set(config.value::jsonb, '{enabled}', 'true'::jsonb, true)::text",
+                 ON CONFLICT (key) DO NOTHING",
             )
             .execute(&self.pool)
             .await?;
             record_migration(
                 &self.pool,
                 "129_enforce_privacy_policy",
-                "normalize legacy privacy policy to the non-disableable protected state",
+                "seed default privacy policy when absent",
             )
             .await?;
         }
@@ -1631,6 +1655,233 @@ impl VigilDb {
             )
             .await?;
         }
+
+        // Migration #136: remove the retired callback-phishing detector from
+        // persisted pipeline configuration and module-data customizations.
+        // The detector and its evidence vocabulary no longer exist in the
+        // runtime, so stale database entries must not be reintroduced by a
+        // reload or by an administrator's saved overrides.
+        let toad_detector_removal_needed: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM schema_migrations \
+             WHERE version = '136_remove_toad_detect')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if toad_detector_removal_needed {
+            if let Some(pipeline_json) = self.get_config("security_pipeline").await? {
+                let mut pipeline: serde_json::Value = serde_json::from_str(&pipeline_json)?;
+                if let Some(modules) = pipeline.get_mut("modules").and_then(|v| v.as_array_mut()) {
+                    modules.retain(|module| {
+                        module.get("id").and_then(|v| v.as_str()) != Some("toad_detect")
+                    });
+                }
+                if let Some(weights) = pipeline
+                    .get_mut("verdict_config")
+                    .and_then(|v| v.get_mut("weights"))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    weights.remove("toad_detect");
+                }
+                let updated_pipeline = serde_json::to_string(&pipeline)?;
+                sqlx::query("UPDATE config SET value = $2 WHERE key = $1")
+                    .bind("security_pipeline")
+                    .bind(updated_pipeline)
+                    .execute(&self.pool)
+                    .await?;
+            }
+
+            if let Some(seed_json) = self.get_config("engine_module_data_seed").await? {
+                let mut seed: serde_json::Value = serde_json::from_str(&seed_json)?;
+                if let Some(lists) = seed.get_mut("lists").and_then(|v| v.as_object_mut()) {
+                    lists.retain(|key, _| !key.starts_with("toad_"));
+                }
+                let updated_seed = serde_json::to_string(&seed)?;
+                sqlx::query("UPDATE config SET value = $2 WHERE key = $1")
+                    .bind("engine_module_data_seed")
+                    .bind(updated_seed)
+                    .execute(&self.pool)
+                    .await?;
+            }
+
+            if let Some(overrides_json) = self.get_config("engine_module_data_overrides").await? {
+                let mut overrides: serde_json::Value = serde_json::from_str(&overrides_json)?;
+                if let Some(entries) = overrides
+                    .get_mut("overrides")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    entries.retain(|key, _| !key.starts_with("toad_"));
+                }
+                let updated_overrides = serde_json::to_string(&overrides)?;
+                sqlx::query("UPDATE config SET value = $2 WHERE key = $1")
+                    .bind("engine_module_data_overrides")
+                    .bind(updated_overrides)
+                    .execute(&self.pool)
+                    .await?;
+            }
+
+            record_migration(
+                &self.pool,
+                "136_remove_toad_detect",
+                "remove retired callback-phishing detector configuration and vocabulary",
+            )
+            .await?;
+        }
+
+        // Migration #137: refresh persisted module-data seed with cleaned
+        // domain_impersonation_targets_v1, corroboration-gated
+        // semantic_intent_review_policy_v2, and quota/verification phishing
+        // vocabulary; also strip RFC 5322 comments from stored sender_domain.
+        let p0_p1_seed_refresh_needed: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM schema_migrations \
+             WHERE version = '137_p0_p1_seed_and_sender_domain_cleanup')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if p0_p1_seed_refresh_needed {
+            let refreshed_seed = serde_json::to_string(
+                &serde_json::from_str::<serde_json::Value>(embedded_module_data_seed())?,
+            )?;
+            sqlx::query(
+                "INSERT INTO config (key, value) VALUES ($1, $2) \
+                 ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind("engine_module_data_seed")
+            .bind(refreshed_seed)
+            .execute(&self.pool)
+            .await?;
+
+            // Historical sessions.sender_domain rows are intentionally NOT
+            // rewritten here: on a production-sized table (100M+ rows) even a
+            // 30-day bounded UPDATE ran for many minutes with every service
+            // paused. New rows are normalized on write by
+            // `extract_session_sender_domain`; readers that need exact
+            // domains parse `mail_from` directly.
+            record_migration(
+                &self.pool,
+                "137_p0_p1_seed_and_sender_domain_cleanup",
+                "refresh module-data seed (cleaned domain_impersonation, corroboration-gated semantic review, quota phishing phrases) and normalize sender_domain",
+            )
+            .await?;
+        }
+
+        // Migration #138: delivery-chain outbound reconciliation metadata.
+        // Index `(client_ip, vigilyx_text_timestamptz(observed_at))` makes
+        // per-node outbound mirror baseline discovery O(log N), and the
+        // conditional sessions trigger links pre-DATA terminal RCPT 550
+        // rejections and mirror-drop/stream-gap outbound attempts back onto
+        // the upstream gateway hop without scanning sessions JSONB at query time.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_delivery_hops_client_observed_ts \
+             ON email_delivery_hops (client_ip, vigilyx_text_timestamptz(observed_at))",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE OR REPLACE FUNCTION vigilyx_refresh_hop_outbound_reconciliation()
+            RETURNS TRIGGER
+            LANGUAGE plpgsql
+            AS $function$
+            DECLARE
+                is_rcpt_rejected BOOLEAN := FALSE;
+                is_capture_incomplete BOOLEAN := FALSE;
+                has_354 BOOLEAN := FALSE;
+                has_security_reject BOOLEAN := FALSE;
+                session_ts TIMESTAMPTZ;
+            BEGIN
+                IF NEW.message_id IS NOT NULL
+                   OR NEW.mail_from IS NULL
+                   OR NEW.client_ip = NEW.server_ip
+                THEN
+                    RETURN NEW;
+                END IF;
+
+                session_ts := COALESCE(NEW.started_at_ts, vigilyx_text_timestamptz(NEW.started_at));
+                IF session_ts IS NULL THEN
+                    RETURN NEW;
+                END IF;
+
+                IF jsonb_typeof(NEW.content->'smtp_dialog') = 'array' THEN
+                    SELECT
+                        BOOL_OR(dialog->>'direction' = 'inbound' AND dialog->>'command' ~ '^(550|551|553)([[:space:]-]|$)'),
+                        BOOL_OR(dialog->>'direction' = 'inbound' AND dialog->>'command' ~ '^354([[:space:]-]|$)'),
+                        BOOL_OR(dialog->>'direction' = 'inbound' AND dialog->>'command' ~ '^55[0-4] 5\.7\.[0-9]+ SECURITY_POLICY_REJECTED$')
+                    INTO is_rcpt_rejected, has_354, has_security_reject
+                    FROM jsonb_array_elements(NEW.content->'smtp_dialog') AS dialog;
+
+                    is_rcpt_rejected := COALESCE(is_rcpt_rejected, FALSE)
+                        AND NOT COALESCE(has_354, FALSE)
+                        AND NOT COALESCE(has_security_reject, FALSE);
+                END IF;
+
+                IF NOT is_rcpt_rejected THEN
+                    is_capture_incomplete := (NOT COALESCE(NEW.content_is_complete, FALSE))
+                        OR NEW.error_reason IS NOT NULL
+                        OR COALESCE(NEW.total_bytes, 0) > 2048
+                        OR COALESCE(has_354, FALSE);
+                END IF;
+
+                IF NOT is_rcpt_rejected AND NOT is_capture_incomplete THEN
+                    RETURN NEW;
+                END IF;
+
+                UPDATE email_delivery_hops h
+                SET terminal_rcpt_rejected = h.terminal_rcpt_rejected OR is_rcpt_rejected,
+                    outbound_capture_incomplete = h.outbound_capture_incomplete OR (NOT is_rcpt_rejected AND is_capture_incomplete)
+                FROM sessions in_s
+                WHERE h.session_id = in_s.id
+                  AND h.server_ip = NEW.client_ip
+                  AND vigilyx_text_timestamptz(h.observed_at)
+                      BETWEEN session_ts - INTERVAL '180 seconds'
+                          AND session_ts + INTERVAL '5 seconds'
+                  AND in_s.mail_from IS NOT NULL
+                  AND LOWER(in_s.mail_from) = LOWER(NEW.mail_from)
+                  AND (
+                      NEW.rcpt_to IS NULL
+                      OR NEW.rcpt_to = '[]'
+                      OR in_s.rcpt_to IS NULL
+                      OR in_s.rcpt_to = NEW.rcpt_to
+                  );
+
+                RETURN NEW;
+            END;
+            $function$
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            DO $block$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM pg_trigger
+                    WHERE tgname = 'trg_sessions_refresh_hop_outbound_reconciliation'
+                      AND tgrelid = 'sessions'::regclass
+                      AND NOT tgisinternal
+                ) THEN
+                    CREATE TRIGGER trg_sessions_refresh_hop_outbound_reconciliation
+                    AFTER INSERT OR UPDATE OF content ON sessions
+                    FOR EACH ROW
+                    WHEN (NEW.message_id IS NULL AND NEW.mail_from IS NOT NULL AND NEW.client_ip <> NEW.server_ip)
+                    EXECUTE FUNCTION vigilyx_refresh_hop_outbound_reconciliation();
+                END IF;
+            END;
+            $block$
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        record_migration(
+            &self.pool,
+            "138_delivery_reconciliation_metadata",
+            "add terminal_rcpt_rejected and outbound_capture_incomplete delivery reconciliation columns, outbound baseline index, and trigger",
+        )
+        .await?;
 
         self.init_privacy_tables().await?;
 

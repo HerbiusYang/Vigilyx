@@ -26,12 +26,20 @@ pub struct RawpacketInfo {
     pub dst_port: u16,
     pub protocol: Protocol,
     pub direction: Direction,
-    /// TCP sequence number used for stream reassembly.
+    /// Sequence number from the wire, including a SYN when present.
     pub tcp_seq: u32,
     /// TCP acknowledgment number.
     pub tcp_ack: u32,
     /// TCP flags (SYN/FIN/RST/ACK/PSH).
     pub tcp_flags: u8,
+}
+
+impl RawpacketInfo {
+    /// TCP orders SYN before its payload, including data in a Fast Open SYN-ACK.
+    pub(crate) fn payload_seq(&self) -> u32 {
+        self.tcp_seq
+            .wrapping_add(u32::from(self.tcp_flags & 0x02 != 0))
+    }
 }
 
 /// IP Address
@@ -512,6 +520,21 @@ fn parse_ipv6(data: Bytes, port_bitmap: &PortBitmap) -> Option<RawpacketInfo> {
         return None;
     }
 
+    // Honor the IPv6 payload-length field (RFC 8200 §3) so trailing Ethernet
+    // padding or capture trailers are never appended to the TCP payload.
+    // Payload length 0 is reserved for RFC 2675 Jumbograms; only slice when
+    // non-zero.
+    let payload_length = u16::from_be_bytes([data[4], data[5]]) as usize;
+    let data = if payload_length > 0 {
+        let total_length = 40usize.checked_add(payload_length)?;
+        if total_length > data.len() {
+            return None; // Truncated IPv6 packet.
+        }
+        data.slice(..total_length)
+    } else {
+        data
+    };
+
     let src_ip = Ipv6Addr::from([
         data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15], data[16],
         data[17], data[18], data[19], data[20], data[21], data[22], data[23],
@@ -973,5 +996,27 @@ mod tests {
         )
         .expect("normal reply parsed");
         assert_eq!(normal.direction, Direction::Inbound);
+    }
+
+    #[test]
+    fn ipv6_packet_trims_trailing_ethernet_padding_using_payload_length() {
+        let bitmap = PortBitmap::from_ports(&[25]);
+        let tcp = tcp_segment(52000, 25, 0x18, b"DATA\r\n");
+        let mut frame = vec![0u8; 14 + 40 + tcp.len() + 6]; // +6 bytes trailing padding
+        frame[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+        let ip6 = &mut frame[14..];
+        ip6[0] = 0x60;
+        ip6[4..6].copy_from_slice(&(tcp.len() as u16).to_be_bytes());
+        ip6[6] = 6; // TCP
+        ip6[7] = 64;
+        ip6[8..24].copy_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+        ip6[24..40].copy_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).octets());
+        ip6[40..40 + tcp.len()].copy_from_slice(&tcp);
+        ip6[40 + tcp.len()..].fill(0xAA);
+
+        let mut reassembler = Ipv4FragmentReassembler::default();
+        let parsed = parse_packet_with_reassembler(Bytes::from(frame), &bitmap, &mut reassembler)
+            .expect("valid IPv6 packet should parse");
+        assert_eq!(parsed.payload.as_ref(), b"DATA\r\n");
     }
 }

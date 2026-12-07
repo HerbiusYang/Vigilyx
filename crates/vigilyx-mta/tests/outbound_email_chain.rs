@@ -370,5 +370,99 @@ async fn real_postgres_persists_mta_and_mirror_reviews_idempotently() -> Result<
     assert!(!stored.2.unwrap_or_default().contains("13800138000"));
     assert_eq!(stored.3, "inspected");
 
+    // A late receipt still owns the transport outcome when another pass has
+    // already recorded richer inspection evidence for this session.
+    let mut final_review = mta_review.clone();
+    final_review.inspection_reason = Some("content_scan_not_run".into());
+    final_review.inspection_status = vigilyx_core::EmailInspectionStatus::Incomplete;
+    final_review.action = EmailReviewAction::Allow;
+    final_review.delivery_status = Some("relayed".into());
+    let verdict_id = uuid::Uuid::new_v4();
+    final_review.verdict_id = Some(verdict_id);
+    for _ in 0..2 {
+        db.upsert_final_mta_email_review(&final_review).await?;
+    }
+    db.finish_pending_mta_audit(
+        final_review.session_id,
+        EmailReviewAction::Audit,
+        "mta_delivery_unconfirmed",
+        None,
+        Some(final_review.created_at),
+    )
+    .await?;
+    let stored = db
+        .get_email_data_security_review(final_review.id)
+        .await?
+        .unwrap();
+    assert_eq!(stored.inspection_status, mta_review.inspection_status);
+    assert_eq!(
+        stored.dlp_details.is_some(),
+        mta_review.dlp_details.is_some()
+    );
+    assert_eq!(stored.delivery_status.as_deref(), Some("relayed"));
+    assert_eq!(stored.verdict_id, Some(verdict_id));
+
+    let mut pending = mta_review;
+    pending.session_id = uuid::Uuid::new_v4();
+    pending.id = pending.session_id;
+    pending.dedupe_key = format!("session:{}", pending.session_id);
+    pending.delivery_status = Some("mta_audit_pending".into());
+    db.begin_mta_email_audit(&pending).await?;
+    let mut lock = db.pool().begin().await?;
+    sqlx::query("SELECT id FROM data_security_email_reviews WHERE id=$1 FOR UPDATE")
+        .bind(pending.id.to_string())
+        .fetch_one(&mut *lock)
+        .await?;
+    let blocked = timeout(Duration::from_secs(3), db.begin_mta_email_audit(&pending))
+        .await
+        .context("SMTP audit admission waited for the shared database timeout")?;
+    assert!(blocked.is_err());
+    lock.rollback().await?;
+    db.begin_mta_email_audit(&pending).await?;
+    db.finish_pending_mta_audit(
+        pending.session_id,
+        EmailReviewAction::Audit,
+        "mta_delivery_unconfirmed",
+        Some(verdict_id),
+        Some(pending.created_at),
+    )
+    .await?;
+    let orphan = db
+        .get_email_data_security_review(pending.id)
+        .await?
+        .unwrap();
+    assert_eq!(
+        orphan.delivery_status.as_deref(),
+        Some("mta_delivery_unconfirmed")
+    );
+    assert_eq!(orphan.verdict_id, Some(verdict_id));
+    assert_eq!(orphan.action, EmailReviewAction::Audit);
+
+    // Model the ordering when an initial INSERT reaches PostgreSQL only after
+    // its MTA connection has been cancelled and its local slot reconciled.
+    pending.session_id = uuid::Uuid::new_v4();
+    pending.id = pending.session_id;
+    pending.dedupe_key = format!("session:{}", pending.session_id);
+    db.finish_pending_mta_audit(
+        pending.session_id,
+        EmailReviewAction::Tempfail,
+        "audit_storage_unavailable",
+        None,
+        Some(pending.created_at),
+    )
+    .await?;
+    db.upsert_email_data_security_review(&pending).await?;
+    assert!(db.begin_mta_email_audit(&pending).await.is_err());
+    let delayed = db
+        .get_email_data_security_review(pending.id)
+        .await?
+        .unwrap();
+    assert_eq!(delayed.action, EmailReviewAction::Tempfail);
+    assert_eq!(delayed.created_at, pending.created_at);
+    assert_eq!(
+        delayed.delivery_status.as_deref(),
+        Some("audit_storage_unavailable")
+    );
+
     Ok(())
 }

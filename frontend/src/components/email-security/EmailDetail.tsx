@@ -3,7 +3,7 @@ import { useLocation, useParams, Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import type { EmailSession, ApiResponse, SecurityVerdict, ModuleResult } from '../../types'
 import { decodeMimeWord } from '../../utils/mime'
-import { formatBytes, formatClockTime, formatDateFull, getFileIcon, isEncryptedPort } from '../../utils/format'
+import { formatBytes, formatClockTime, formatDateFull, getFileIcon, isOpaqueTlsCapture, sessionTransportTls } from '../../utils/format'
 import { apiFetch } from '../../utils/api'
 import { PRIVACY_LEASE_HEADER, usePrivacyAccess } from '../../hooks/usePrivacyAccess'
 import { usePrivacyPolicy } from '../../hooks/usePrivacyPolicy'
@@ -14,7 +14,7 @@ import SecurityAnalysisView, { RadarChart, isModuleUnavailable } from './Securit
 import FeedbackPanel from './FeedbackPanel'
 import { categoryLabel, classificationLabel, threatTypeLabel } from './categoryLabels'
 
-const EMAIL_PRIVACY_SCOPES = ['body', 'html', 'headers', 'verdict', 'attachment_download', 'eml_download'] as const
+const EMAIL_PRIVACY_SCOPES = ['body', 'html', 'headers', 'verdict'] as const
 
 const MAX_ATTACHMENT_DOWNLOAD_BYTES = 25 * 1024 * 1024
 const RESCAN_POLL_INTERVAL_MS = 500
@@ -94,6 +94,7 @@ export default function EmailDetail() {
   const [rescanStatus, setRescanStatus] = useState<'idle' | 'loading' | 'analyzing' | 'done' | 'error'>('idle')
   const [whitelistStatus, setWhitelistStatus] = useState<'idle' | 'loading' | 'done' | 'error'>('idle')
   const [copiedLinkIndex, setCopiedLinkIndex] = useState<number | null>(null)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
   const privacyAccess = usePrivacyAccess(id ? { resource_type: 'session', resource_id: id } : null)
   const privacyPolicy = usePrivacyPolicy()
   const authorizationKey = JSON.stringify([
@@ -167,6 +168,7 @@ export default function EmailDetail() {
     setModuleResults([])
     setRelatedSessions([])
     setError(null)
+    setDownloadError(null)
     setLoading(true)
     if (privacyPolicy.loading) return
     if (privacyPolicy.error) {
@@ -345,21 +347,47 @@ export default function EmailDetail() {
     }
   }
 
+  const downloadsBlockedByPrivacy = privacyPolicy.enabled || privacyPolicy.loading || privacyPolicy.error
+
+  const triggerBlobDownload = (blob: Blob, downloadName: string) => {
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = downloadName
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  }
+
+  const formatDownloadError = (status: number): string => {
+    if (status === 403) return t('emailSecurity.attachmentDownloadFailedPrivacy')
+    if (status === 422) return t('emailSecurity.attachmentDownloadFailedCorrupted')
+    if (status === 413) return t('emailSecurity.attachmentDownloadFailedTooLarge')
+    if (status === 404) return t('emailSecurity.attachmentUnavailable')
+    return t('emailSecurity.attachmentDownloadFailedGeneric')
+  }
+
   const downloadAttachment = async (index: number, filename: string) => {
     if (!id) return
+    if (downloadsBlockedByPrivacy) {
+      setDownloadError(t('emailSecurity.attachmentDownloadFailedPrivacy'))
+      return
+    }
+    setDownloadError(null)
     try {
       const res = await apiFetch(`/api/sessions/${id}/attachments/${index}`, { headers: privacyHeaders })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok) {
+        setDownloadError(formatDownloadError(res.status))
+        return
+      }
       const blob = await res.blob()
       if (currentAuthorizationKey.current !== authorizationKey) return
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = decodeMimeWord(filename) || filename || `attachment-${index + 1}`
-      a.click()
-      URL.revokeObjectURL(url)
+      triggerBlobDownload(blob, decodeMimeWord(filename) || filename || `attachment-${index + 1}`)
     } catch (e) {
       console.error('Attachment download failed:', e)
+      setDownloadError(t('emailSecurity.attachmentDownloadFailedGeneric'))
     }
   }
 
@@ -383,8 +411,8 @@ export default function EmailDetail() {
     )
   }
 
-  const isEncrypted = session.content?.is_encrypted || isEncryptedPort(session.server_port)
-  if (isEncrypted) {
+  const tls = sessionTransportTls(session)
+  if (isOpaqueTlsCapture(session)) {
     return (
       <div className="email-detail-error">
         <div className="error-icon">🔒</div>
@@ -399,6 +427,9 @@ export default function EmailDetail() {
   const displayContent = session.content
   const hasContent = displayContent?.body_text || displayContent?.body_html
   const attachmentCount = displayContent?.attachments?.length || 0
+  const attachmentCaptureIncomplete = displayContent?.is_complete === false
+    || displayContent?.truncated === true
+    || Boolean(session.error_reason && /(smtp_stream_gap|smtp_payload_incomplete|mime_content_incomplete)/.test(session.error_reason))
   const headerCount = session.content?.headers?.length || 0
   const linkCount = displayContent?.links?.length || 0
   const suspiciousLinkCount = displayContent?.links?.filter(l => l.suspicious).length || 0
@@ -554,8 +585,8 @@ export default function EmailDetail() {
             <span className="ed-conn-val ed-mono">
               {session.client_ip}:{session.client_port} → {session.server_ip}:{session.server_port}
             </span>
-            {isEncrypted && <span className="ed-conn-tag ed-conn-tls">TLS</span>}
-            {!isEncrypted && session.protocol === 'SMTP' && <span className="ed-conn-tag ed-conn-plain">{t('emailSecurity.plaintext')}</span>}
+            {tls && <span className="ed-conn-tag ed-conn-tls">TLS</span>}
+            {tls === false && session.protocol === 'SMTP' && <span className="ed-conn-tag ed-conn-plain">{t('emailSecurity.plaintext')}</span>}
           </div>
 
           {/* SMTP authentication info */}
@@ -568,10 +599,10 @@ export default function EmailDetail() {
           )}
 
           {/* Encryption/plaintext warning */}
-          {isEncrypted && (
+          {tls && (
             <div className="ed-banner ed-banner--tls">{t('emailSecurity.tlsEncryptedBanner')}</div>
           )}
-          {!isEncrypted && session.protocol === 'SMTP' && !session.server_ip.startsWith('10.') && !session.server_ip.startsWith('192.168.') && (
+          {tls === false && session.protocol === 'SMTP' && !session.server_ip.startsWith('10.') && !session.server_ip.startsWith('192.168.') && (
             <div className="ed-banner ed-banner--warn">{t('emailSecurity.plaintextBanner')}</div>
           )}
           {inspectionIncomplete && (
@@ -631,6 +662,18 @@ export default function EmailDetail() {
           defaultScopes={[...EMAIL_PRIVACY_SCOPES]}
           onLeaseReady={() => void privacyAccess.refresh()}
         />
+      )}
+
+      {privacyPolicy.enabled && session.privacy?.reason === 'threat_email' && (
+        <div className="privacy-access-message" role="note" style={{ marginBottom: 12 }}>
+          {t('emailSecurity.threatEmailPrivacyNotice')}
+        </div>
+      )}
+
+      {downloadError && (
+        <div className="privacy-access-message privacy-access-message--error" role="alert" style={{ marginBottom: 12 }}>
+          {downloadError}
+        </div>
       )}
 
       {/* Tab navigation */}
@@ -720,23 +763,29 @@ export default function EmailDetail() {
           )}
           <button
             className="detail-tab ed-eml-btn"
+            disabled={downloadsBlockedByPrivacy}
+            style={downloadsBlockedByPrivacy ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
             onClick={async () => {
+              if (downloadsBlockedByPrivacy) {
+                setDownloadError(t('emailSecurity.attachmentDownloadFailedPrivacy'))
+                return
+              }
+              setDownloadError(null)
               try {
                 const res = await apiFetch(`/api/sessions/${id}/eml`, { headers: privacyHeaders })
-                if (!res.ok) throw new Error(`HTTP ${res.status}`)
+                if (!res.ok) {
+                  setDownloadError(formatDownloadError(res.status))
+                  return
+                }
                 const blob = await res.blob()
                 if (currentAuthorizationKey.current !== authorizationKey) return
-                const url = URL.createObjectURL(blob)
-                const a = document.createElement('a')
-                a.href = url
-                a.download = `${id}.eml`
-                a.click()
-                URL.revokeObjectURL(url)
+                triggerBlobDownload(blob, `${id}.eml`)
               } catch (e) {
                 console.error('EML download failed:', e)
+                setDownloadError(t('emailSecurity.attachmentDownloadFailedGeneric'))
               }
             }}
-            title={t('emailSecurity.downloadEml')}
+            title={downloadsBlockedByPrivacy ? t('emailSecurity.downloadDisabledPrivacy') : t('emailSecurity.downloadEml')}
           >
             📥 EML
           </button>
@@ -751,13 +800,7 @@ export default function EmailDetail() {
         {/* Message body */}
         {activeTab === 'content' && (
           <div className="content-section">
-            {isEncrypted ? (
-              <div className="no-content-notice">
-                <div className="notice-icon">🔒</div>
-                <h3>{t('emailSecurity.encryptedNoBody')}</h3>
-                <p>{t('emailSecurity.encryptedNoBodyHint')}</p>
-              </div>
-            ) : !hasContent ? (
+            {!hasContent ? (
               <div className="no-content-notice">
                 <div className="notice-icon">📄</div>
                 <h3>{t('emailSecurity.noBodyYet')}</h3>
@@ -870,9 +913,23 @@ export default function EmailDetail() {
         {/* Attachments */}
         {activeTab === 'attachments' && (
           <div className="attachments-section">
+            {downloadsBlockedByPrivacy && (
+              <div className="privacy-access-message" role="note" style={{ marginBottom: 12 }}>
+                {t('emailSecurity.attachmentDisabledPrivacy')}
+              </div>
+            )}
+            {!downloadsBlockedByPrivacy && attachmentCaptureIncomplete && attachmentCount > 0 && (
+              <div className="privacy-access-message privacy-access-message--error" role="alert" style={{ marginBottom: 12 }}>
+                {t('emailSecurity.attachmentCaptureIncompleteNotice')}
+              </div>
+            )}
             {displayContent?.attachments && displayContent.attachments.length > 0 ? (
               <div className="attachments-grid">
-                {displayContent.attachments.map((att, idx) => (
+                {displayContent.attachments.map((att, idx) => {
+                  const canDownload = !downloadsBlockedByPrivacy
+                    && !attachmentCaptureIncomplete
+                    && att.size <= MAX_ATTACHMENT_DOWNLOAD_BYTES
+                  return (
                   <div key={idx} className="attachment-card">
                     <div className="attachment-icon">
                       {getFileIcon(att.content_type)}
@@ -886,8 +943,23 @@ export default function EmailDetail() {
                       <div className="attachment-hash" title={att.hash}>
                         SHA256: {att.hash.substring(0, 32)}...
                       </div>
-                      {att.size <= MAX_ATTACHMENT_DOWNLOAD_BYTES ? (
+                      {downloadsBlockedByPrivacy ? (
                         <button
+                          type="button"
+                          className="attachment-download-btn"
+                          disabled
+                          style={{ opacity: 0.55, cursor: 'not-allowed' }}
+                          title={t('emailSecurity.attachmentDisabledPrivacy')}
+                        >
+                          {t('emailSecurity.downloadAttachment')}
+                        </button>
+                      ) : attachmentCaptureIncomplete ? (
+                        <span className="attachment-no-data" title={t('emailSecurity.attachmentCaptureIncompleteNotice')}>
+                          {t('emailSecurity.attachmentCaptureIncomplete')}
+                        </span>
+                      ) : canDownload ? (
+                        <button
+                          type="button"
                           className="attachment-download-btn"
                           onClick={() => downloadAttachment(idx, att.filename)}
                         >
@@ -898,7 +970,8 @@ export default function EmailDetail() {
                       )}
                     </div>
                   </div>
-                ))}
+                  )
+                })}
               </div>
             ) : (
               <div className="no-data-notice">
@@ -952,7 +1025,7 @@ export default function EmailDetail() {
                 })}
 
                 {/* STARTTLS analysis summary */}
-                {session.protocol === 'SMTP' && (
+                {session.protocol === 'SMTP' && tls !== undefined && (
                   <div className="smtp-analysis-summary">
                     <h4>{t('emailSecurity.smtpSecurityAnalysis')}</h4>
                     <div className="analysis-items">
@@ -970,23 +1043,23 @@ export default function EmailDetail() {
                               <span className="analysis-icon">{hasStartTlsCap ? '✓' : '✗'}</span>
                               <span>{hasStartTlsCap ? t('emailSecurity.serverSupportsStarttls') : t('emailSecurity.serverNoStarttls')}</span>
                             </div>
-                            <div className={`analysis-item ${clientSentStartTls ? 'good' : isEncrypted ? 'good' : 'warn'}`}>
+                            <div className={`analysis-item ${clientSentStartTls ? 'good' : tls ? 'good' : 'warn'}`}>
                               <span className="analysis-icon">
-                                {clientSentStartTls ? '✓' : isEncrypted ? '✓' : '✗'}
+                                {clientSentStartTls ? '✓' : tls ? '✓' : '✗'}
                               </span>
                               <span>
                                 {clientSentStartTls
                                   ? t('emailSecurity.clientInitiatedStarttls')
-                                  : isEncrypted
+                                  : tls
                                     ? t('emailSecurity.implicitTls')
                                     : hasStartTlsCap
                                       ? t('emailSecurity.clientSkippedStarttls')
                                       : t('emailSecurity.connectionUnencrypted')}
                               </span>
                             </div>
-                            <div className={`analysis-item ${isEncrypted ? 'good' : 'warn'}`}>
-                              <span className="analysis-icon">{isEncrypted ? '🔒' : '⚠️'}</span>
-                              <span>{isEncrypted ? t('emailSecurity.emailEncryptedTransmit') : t('emailSecurity.emailPlaintextTransmit')}</span>
+                            <div className={`analysis-item ${tls ? 'good' : 'warn'}`}>
+                              <span className="analysis-icon">{tls ? '🔒' : '⚠️'}</span>
+                              <span>{tls ? t('emailSecurity.emailEncryptedTransmit') : t('emailSecurity.emailPlaintextTransmit')}</span>
                             </div>
                             {session.auth_info && (
                               <div className={`analysis-item ${session.auth_info.auth_success ? 'good' : 'warn'}`}>
@@ -994,7 +1067,7 @@ export default function EmailDetail() {
                                 <span>
                                   SMTP AUTH {session.auth_info.auth_method} {t('emailSecurity.login')}
                                   {session.auth_info.username ? ` (${session.auth_info.username})` : ''}
-                                  {!isEncrypted && ` - ${t('emailSecurity.credentialsPlaintext')}`}
+                                  {tls === false && ` - ${t('emailSecurity.credentialsPlaintext')}`}
                                 </span>
                               </div>
                             )}

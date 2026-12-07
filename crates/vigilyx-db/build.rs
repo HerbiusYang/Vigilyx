@@ -4,6 +4,7 @@
 fn main() {
     for path in [
         "../../shared/schemas/engine_module_data_seed.json",
+        "../../shared/schemas/domain_impersonation_seed.json",
         "../vigilyx-engine/src/semantic/data/context.json",
         "../vigilyx-engine/src/semantic/data/scenarios.json",
         "../vigilyx-engine/src/semantic/data/relations.json",

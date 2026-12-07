@@ -106,6 +106,7 @@ impl VigilDb {
         // FALSE marker keeps legacy rows eligible for bounded compatibility
         // backfill instead of silently treating them as non-bounces.
         for statement in [
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS transport_tls BOOLEAN",
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS started_at_ts TIMESTAMPTZ",
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ended_at_ts TIMESTAMPTZ",
             "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bounce_metadata_ready BOOLEAN NOT NULL DEFAULT FALSE",
@@ -279,11 +280,13 @@ impl VigilDb {
         .execute(&self.pool)
         .await?;
 
+        // Backfill only once, when the model is first introduced. An empty
+        // hourly table is a legitimate steady state (no external logins in the
+        // retained window), so it must not retrigger a full `sessions` scan:
+        // on a production-sized table (100M+ rows, hundreds of GB) that scan
+        // runs for hours and keeps every service paused during a deployment.
         let login_hourly_backfill_needed: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '015_external_login_hourly') \
-             OR (NOT EXISTS (SELECT 1 FROM external_login_hourly) AND EXISTS (\
-                 SELECT 1 FROM sessions WHERE started_at_ts IS NOT NULL\
-             ))",
+            "SELECT NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '015_external_login_hourly')",
         )
         .fetch_one(&self.pool)
         .await?;

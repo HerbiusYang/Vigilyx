@@ -36,28 +36,15 @@ class CargoAuditGuards(unittest.TestCase):
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             return result, calls
 
-    def test_lock_only_sqlite_has_one_specific_exception(self):
+    def test_cargo_audit_runs_without_advisory_exceptions(self):
         result, calls = self.run_audit()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[0], ['tree', '--locked', '--workspace', '--all-features',
-                                    '--target', 'all', '--prefix', 'none', '--color', 'never'])
-        self.assertEqual(calls[1], ['audit', '--ignore', 'RUSTSEC-2026-0459'])
+        self.assertEqual(calls, [['audit']])
 
-    def test_active_sqlite_blocks_exception(self):
-        for name in ('libsqlite3-sys', 'sqlx-sqlite', 'rusqlite'):
-            with self.subTest(name=name):
-                result, calls = self.run_audit(AUDIT_TEST_TREE=f'{name} v0.37.0')
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(calls), 1)
-                self.assertIn('SQLite is active', result.stderr)
-
-    def test_resolution_and_audit_failures_propagate(self):
-        result, calls = self.run_audit(AUDIT_TEST_TREE_STATUS='7')
-        self.assertEqual(result.returncode, 7)
-        self.assertEqual(len(calls), 1)
+    def test_audit_failures_propagate(self):
         result, calls = self.run_audit(AUDIT_TEST_STATUS='9')
         self.assertEqual(result.returncode, 9)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls, [['audit']])
 
     def test_rsa_reintroduction_blocks_audit(self):
         result, calls = self.run_audit(lock='[[package]]\nname = "rsa"\n')

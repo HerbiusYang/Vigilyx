@@ -1,7 +1,7 @@
 //! systemstatusProcess: systemstatus, Sniffer status, system
 
 use axum::{Json, extract::State, response::IntoResponse};
-use chrono::{Local, Offset};
+use chrono::{DateTime, Local, Offset, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -56,6 +56,21 @@ pub struct MtaStatus {
     pub timeout_failopen: u64,
 }
 
+const HEARTBEAT_TIMEOUT: chrono::Duration = chrono::Duration::seconds(30);
+
+pub(crate) fn heartbeat_is_fresh(last_update: &str, now: DateTime<Utc>) -> bool {
+    DateTime::parse_from_rfc3339(last_update).is_ok_and(|timestamp| {
+        let age = now.signed_duration_since(timestamp.with_timezone(&Utc));
+        age >= chrono::Duration::zero() && age < HEARTBEAT_TIMEOUT
+    })
+}
+
+impl MtaStatus {
+    pub(crate) fn is_online_at(&self, now: DateTime<Utc>) -> bool {
+        self.online && heartbeat_is_fresh(&self.last_update, now)
+    }
+}
+
 /// Systemstatus
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatus {
@@ -108,7 +123,8 @@ pub async fn get_system_status(State(state): State<Arc<AppState>>) -> impl IntoR
     // get sniffer status
     let sniffer = state.monitoring.sniffer_status.read().await.clone();
     // get MTA status
-    let mta = state.monitoring.mta_status.read().await.clone();
+    let mut mta = state.monitoring.mta_status.read().await.clone();
+    mta.online = mta.is_online_at(Utc::now());
 
     let local_now = Local::now();
     let server_utc_offset_minutes = local_now.offset().fix().local_minus_utc() / 60;
@@ -180,8 +196,9 @@ pub async fn update_sniffer_status(
 /// MTA status (For MTA proxy)
 pub async fn update_mta_status(
     State(state): State<Arc<AppState>>,
-    Json(status): Json<MtaStatus>,
+    Json(mut status): Json<MtaStatus>,
 ) -> impl IntoResponse {
+    status.last_update = Utc::now().to_rfc3339();
     let mut mta = state.monitoring.mta_status.write().await;
     *mta = status;
     ApiResponse::ok(serde_json::json!({"status": "ok"}))

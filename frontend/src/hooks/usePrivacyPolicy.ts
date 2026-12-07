@@ -3,7 +3,7 @@ import type { ApiResponse } from '../types'
 import { apiFetch } from '../utils/api'
 import { EVENTS } from '../utils/events'
 
-export interface PrivacyPolicy {
+interface PrivacyPolicy {
   enabled: boolean
 }
 
@@ -15,6 +15,16 @@ async function readPolicy(response: Response): Promise<PrivacyPolicy> {
 
 async function loadPrivacyPolicy(signal?: AbortSignal): Promise<PrivacyPolicy> {
   return readPolicy(await apiFetch('/api/config/privacy', signal ? { signal } : undefined))
+}
+
+export async function updatePrivacyPolicy(enabled: boolean): Promise<PrivacyPolicy> {
+  const policy = await readPolicy(await apiFetch('/api/config/privacy', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  }))
+  window.dispatchEvent(new Event(EVENTS.PRIVACY_POLICY_CHANGED))
+  return policy
 }
 
 export function usePrivacyPolicy() {

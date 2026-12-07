@@ -2291,6 +2291,15 @@ fn extract_nested_zip_text(
             continue;
         }
 
+        // A CMS member inside an archive is not projected as individual MIME
+        // parts for the full detector pipeline. Keep it in quarantine until
+        // those contents can be inspected, even when the outer ZIP is clean.
+        if let Some(payload) = vigilyx_parser::smime::inspect(&data, &name, "") {
+            if payload != vigilyx_parser::smime::SmimePayload::DetachedSignature {
+                budget.exhausted = true;
+            }
+            continue;
+        }
         let nested_type = detect_file_type(&data);
         if !is_archive_scan_candidate(&name, nested_type) {
             continue;
@@ -2332,9 +2341,9 @@ fn extract_nested_eml_text(
             return None;
         }
     };
-    if content.truncated || content.dropped_attachments > 0 {
-        // The nested parse itself degraded (part/depth budget, dropped or
-        // oversized attachments): its payload was only partially scanned.
+    if content.has_inspection_coverage_gap() || !content.smime_parts.is_empty() {
+        // Nested message text extraction alone cannot vouch for CMS parts
+        // that were never presented to the full detector pipeline.
         budget.exhausted = true;
     }
     let mut out = ExtractedText {
@@ -5253,6 +5262,20 @@ mod tests {
         let text = extract_nested_zip_text(&zip, MAX_NESTED_ATTACHMENT_DEPTH, &mut budget);
 
         assert!(text.is_none());
+        assert!(budget.exhausted);
+    }
+
+    #[test]
+    fn smime_archive_member_requires_full_inner_inspection() {
+        let cms = include_bytes!("../../../vigilyx-parser/tests/fixtures/smime/encrypted.der");
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("meeting-notes", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(cms).unwrap();
+        let archive = writer.finish().unwrap().into_inner();
+        let mut budget = AttachmentExtractionBudget::default();
+        extract_nested_zip_text(&archive, 0, &mut budget);
         assert!(budget.exhausted);
     }
 

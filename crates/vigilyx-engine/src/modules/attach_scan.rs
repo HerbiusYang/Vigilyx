@@ -546,6 +546,23 @@ impl SecurityModule for AttachScanModule {
             if let Some(ref b64) = att.content_base64
                 && let Some(bytes) = decode_base64_bytes_limited(b64, MAX_FILE_SIZE)
             {
+                // Older stored sessions can contain only the outer CMS attachment.
+                // A historical rescan needs positive evidence of inner MIME extraction.
+                if !ctx.session.content.smime_parts.contains_key(&att.hash)
+                    && let Some(payload) =
+                        vigilyx_parser::smime::inspect(&bytes, &att.filename, &att.content_type)
+                    && payload != vigilyx_parser::smime::SmimePayload::DetachedSignature
+                {
+                    categories.push("attachment_inspection_limited".to_string());
+                    coverage_limited_files.push(att.filename.clone());
+                    evidence.push(Evidence {
+                        description:
+                            "S/MIME container has no recorded inspection of its inner content"
+                                .to_string(),
+                        location: Some(format!("attachment:{}", att.filename)),
+                        snippet: None,
+                    });
+                }
                 let magic_result =
                     analyze_magic_bytes(&bytes, &att.filename, last_ext, &att.content_type);
                 total_score += magic_result.score;

@@ -63,6 +63,43 @@ describe('OverviewTab module performance', () => {
     expect(screen.getByText('99.99%')).toBeVisible()
     expect(screen.queryByText('100%')).not.toBeInTheDocument()
   })
+
+  it('visualizes semantic model version and recent detection events', async () => {
+    mockedApiFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({
+        success: true,
+        data: {
+          enabled: true,
+          model_version: '2026.11.20',
+          mode: 'shadow',
+          threshold: 0.42,
+          events: [{
+            session_id: 'session-001',
+            subject: '发票通知',
+            mail_from: 'sender@example.test',
+            analyzed_at: '2026-11-20T12:00:00Z',
+            status: 'ok',
+            mode: 'shadow',
+            model_version: '2026.11.20',
+            score: 0.58,
+            threshold: 0.42,
+            flagged: true,
+            inference_ms: 18,
+          }],
+        },
+        error: null,
+      }),
+    } as unknown as Response)
+
+    render(<OverviewTab stats={null} engineStatus={null} modules={[]} />)
+
+    expect(await screen.findByText('自动语义模型')).toBeVisible()
+    expect(screen.getAllByText('2026.11.20')).not.toHaveLength(0)
+    expect(screen.getByText('发票通知')).toBeVisible()
+    expect(screen.getByText('命中')).toBeVisible()
+  })
 })
 
 describe('RiskVerdictTab score labels', () => {

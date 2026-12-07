@@ -1,7 +1,6 @@
 //! Registry-backed local lexical, attribution, and reply-header guards.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -118,32 +117,36 @@ pub(super) fn strip_quote_prefix(line: &str) -> &str {
         .trim_start_matches(|character: char| character == '>' || character.is_whitespace())
 }
 
-pub(super) fn context_guards(data: &CompiledSemanticData) -> Arc<Option<ContextGuards>> {
-    data.cached("semantic_context_guard_policy_v1", |registry| {
-        let mut value = registry
-            .get_structured("semantic_context_guard_policy_v1")?
-            .clone();
-        fn normalize_values(value: &mut serde_json::Value) {
-            match value {
-                serde_json::Value::String(text) => *text = normalize(text),
-                serde_json::Value::Array(items) => items.iter_mut().for_each(normalize_values),
-                serde_json::Value::Object(items) => items.values_mut().for_each(normalize_values),
-                _ => {}
+pub(super) fn context_guards(data: &CompiledSemanticData) -> Option<&ContextGuards> {
+    data.context_guards
+        .get_or_init(|| {
+            let mut value = data
+                .get_structured("semantic_context_guard_policy_v1")?
+                .clone();
+            fn normalize_values(value: &mut serde_json::Value) {
+                match value {
+                    serde_json::Value::String(text) => *text = normalize(text),
+                    serde_json::Value::Array(items) => items.iter_mut().for_each(normalize_values),
+                    serde_json::Value::Object(items) => {
+                        items.values_mut().for_each(normalize_values)
+                    }
+                    _ => {}
+                }
             }
-        }
-        normalize_values(&mut value);
-        let policy: ContextGuards = serde_json::from_value(value).ok()?;
-        if !(3..=16).contains(&policy.reply_header_window_lines)
-            || policy.marker_exclusions.is_empty()
-            || policy.reminders.is_empty()
-            || policy.reply_headers.sender.is_empty()
-            || policy.reply_headers.date.is_empty()
-            || policy.reply_headers.subject.is_empty()
-        {
-            return None;
-        }
-        Some(policy)
-    })
+            normalize_values(&mut value);
+            let policy: ContextGuards = serde_json::from_value(value).ok()?;
+            if !(3..=16).contains(&policy.reply_header_window_lines)
+                || policy.marker_exclusions.is_empty()
+                || policy.reminders.is_empty()
+                || policy.reply_headers.sender.is_empty()
+                || policy.reply_headers.date.is_empty()
+                || policy.reply_headers.subject.is_empty()
+            {
+                return None;
+            }
+            Some(policy)
+        })
+        .as_ref()
 }
 
 impl ContextGuards {

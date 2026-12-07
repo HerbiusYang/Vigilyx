@@ -12,6 +12,8 @@
 //! - Aggressively inline hot paths
 
 mod bpf;
+#[cfg(test)]
+mod mirror_replay_tests;
 mod packet_parser;
 mod port_bitmap;
 mod publisher;
@@ -1246,7 +1248,6 @@ impl HighPerformanceCapturer {
     /// from packet dispatch makes the important boundary explicit: the
     /// caller never sees a partial payload, and a complete record does not
     /// require an EOF marker.
-    #[allow(dead_code)]
     fn read_pcap_record<R: Read, F: Fn(&[u8]) -> u32>(
         reader: &mut R,
         packet_header: &mut [u8; 16],
@@ -1520,7 +1521,7 @@ impl HighPerformanceCapturer {
         }
 
         // Set BPF handler (onlyCaptureemailProtocolPort)
-        let filter = bpf::build_bpf_filter(&config);
+        let filter = bpf::build_bpf_filter(&config, cap.get_datalink());
         cap.filter(&filter, true)?;
         info!("BPF 滤Device/Handler: {}", filter);
 

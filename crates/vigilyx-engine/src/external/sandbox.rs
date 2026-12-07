@@ -619,8 +619,9 @@ fn parse_cape_report(body: &serde_json::Value) -> Result<SandboxReport, SandboxE
     let score = info
         .get("score")
         .or_else(|| info.get("malscore"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
+        .and_then(|value| value.as_f64())
+        .filter(|score| score.is_finite())
+        .ok_or_else(|| SandboxError::ParseError("CAPE report is missing a numeric score".into()))?;
 
     let duration_secs = info.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
 
@@ -719,6 +720,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cape_error_or_incomplete_report_without_numeric_score_is_not_clean() {
+        assert!(parse_cape_report(&serde_json::json!({"error": true, "data": []})).is_err());
+        assert!(parse_cape_report(&serde_json::json!({"info": {"score": "unknown"}})).is_err());
+        assert_eq!(
+            parse_cape_report(&serde_json::json!({"info": {"malscore": 0.0}}))
+                .unwrap()
+                .score,
+            0.0
+        );
+    }
+
+    #[test]
     fn test_parse_cape_report_minimal() {
         let json = serde_json::json!({
             "info": {"score": 7.5, "duration": 120},
@@ -746,11 +759,7 @@ mod tests {
 
     #[test]
     fn test_parse_cape_report_empty() {
-        let json = serde_json::json!({});
-        let report = parse_cape_report(&json).expect("parse failed");
-        assert!((report.score - 0.0).abs() < 0.01);
-        assert!(report.signatures.is_empty());
-        assert!(report.malfamily.is_none());
+        assert!(parse_cape_report(&serde_json::json!({})).is_err());
     }
 
     #[test]

@@ -171,6 +171,26 @@ describe('EmailDetail actions', () => {
     expect(mockedApiFetch).toHaveBeenCalledWith('/api/sessions/session-001/whitelist', { method: 'POST' })
   })
 
+  it.each(['mta_proxy', 'sniffer'] as const)('uses the capture source to display a 465 verdict for %s', async source => {
+    const original = mockedApiFetch.getMockImplementation()!
+    mockedApiFetch.mockImplementation(async (input, init) =>
+      String(input) === '/api/sessions/session-001'
+        ? jsonResponse({ success: true, data: createEmailSession({ source, server_port: 465, transport_tls: true }), error: null })
+        : original(input, init))
+    render(<MemoryRouter initialEntries={['/emails/session-001']}>
+      <Routes><Route path="/emails/:id" element={<EmailDetail />} /></Routes>
+    </MemoryRouter>)
+    if (source === 'sniffer') {
+      expect(await screen.findByText(i18n.t('emailSecurity.encryptedEmailNotDisplayed'))).toBeVisible()
+      expect(screen.queryByText('This is a test email body.')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /安全分析/ })).not.toBeInTheDocument()
+      return
+    }
+    expect(await screen.findByText(i18n.t('emailSecurity.tlsEncryptedBanner'))).toBeVisible()
+    expect((await screen.findAllByRole('button', { name: /安全分析/ })).length).toBeGreaterThan(0)
+    expect(screen.queryByText(i18n.t('emailSecurity.plaintextBanner'))).not.toBeInTheDocument()
+  })
+
   it('keeps the security tab renderable when a module response omits optional fields', async () => {
     mockedApiFetch.mockImplementation(async (input) => {
       const path = String(input)
@@ -258,5 +278,100 @@ describe('EmailDetail actions', () => {
       .find(button => button.className.includes('detail-tab'))
     await user.click(securityTab!)
     expect(await screen.findByText('内容扫描')).toBeInTheDocument()
+  })
+
+  it('shows threat email body in privacy mode while disabling attachment and EML downloads', async () => {
+    policyMock.enabled = true
+    const original = mockedApiFetch.getMockImplementation()!
+    mockedApiFetch.mockImplementation(async (input, init) => {
+      if (String(input) === '/api/sessions/session-001') {
+        const base = createEmailSession()
+        return jsonResponse({
+          success: true,
+          data: {
+            ...base,
+            threat_level: 'high',
+            privacy: { state: 'revealed', reason: 'threat_email' },
+            content: {
+              ...base.content,
+              attachments: [{
+                filename: '报价单.pdf',
+                content_type: 'application/pdf',
+                size: 2048,
+                hash: '0123456789abcdef0123456789abcdef',
+              }],
+            },
+          },
+          error: null,
+        })
+      }
+      return original(input, init)
+    })
+
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={['/emails/session-001']}>
+        <Routes>
+          <Route path="/emails/:id" element={<EmailDetail />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByText('This is a test email body.')).toBeInTheDocument()
+    expect(screen.getByText(i18n.t('emailSecurity.threatEmailPrivacyNotice'))).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /EML/ })).toBeDisabled()
+
+    const attachTab = (await screen.findAllByRole('button', { name: /附件/ }))
+      .find(button => button.className.includes('detail-tab'))
+    expect(attachTab).toBeDefined()
+    await user.click(attachTab!)
+    expect(screen.getByText(i18n.t('emailSecurity.attachmentDisabledPrivacy'))).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: i18n.t('emailSecurity.downloadAttachment') })).toBeDisabled()
+    expect(mockedApiFetch.mock.calls.some(([input]) => String(input).includes('/attachments/'))).toBe(false)
+  })
+
+  it('blocks attachment download in the UI when capture is incomplete', async () => {
+    const original = mockedApiFetch.getMockImplementation()!
+    mockedApiFetch.mockImplementation(async (input, init) => {
+      if (String(input) === '/api/sessions/session-001') {
+        const base = createEmailSession()
+        return jsonResponse({
+          success: true,
+          data: {
+            ...base,
+            error_reason: 'inspection:smtp_stream_gap;mime_content_incomplete',
+            content: {
+              ...base.content,
+              is_complete: false,
+              attachments: [{
+                filename: 'broken.pdf',
+                content_type: 'application/pdf',
+                size: 12000,
+                hash: '0123456789abcdef0123456789abcdef',
+              }],
+            },
+          },
+          error: null,
+        })
+      }
+      return original(input, init)
+    })
+
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={['/emails/session-001']}>
+        <Routes>
+          <Route path="/emails/:id" element={<EmailDetail />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    const attachTab = (await screen.findAllByRole('button', { name: /附件/ }))
+      .find(button => button.className.includes('detail-tab'))
+    expect(attachTab).toBeDefined()
+    await user.click(attachTab!)
+    expect(screen.getByText(i18n.t('emailSecurity.attachmentCaptureIncompleteNotice'))).toBeInTheDocument()
+    expect(screen.getByText(i18n.t('emailSecurity.attachmentCaptureIncomplete'))).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: i18n.t('emailSecurity.downloadAttachment') })).toBeNull()
   })
 })

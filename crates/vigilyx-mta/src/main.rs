@@ -4,12 +4,14 @@
 //! 3. SecurityEngine
 //! 4. SMTP/SMTPS
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use clap::Parser;
 use futures::StreamExt;
 use serde::Serialize;
+use tokio::net::TcpListener;
 use tokio::sync::broadcast;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use vigilyx_core::models::WsMessage;
@@ -20,6 +22,7 @@ use vigilyx_engine::config::PipelineConfig;
 use vigilyx_engine::modules::registry::reload_runtime_ioc_caches;
 use vigilyx_engine::pipeline::engine::SecurityEngine;
 
+use vigilyx_mta::audit::AuditOutbox;
 use vigilyx_mta::authentication::AuthenticationVerifier;
 use vigilyx_mta::config::{MtaConfig, max_connections_per_ip_from_env};
 use vigilyx_mta::metrics::VerdictMetrics;
@@ -62,10 +65,13 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .or_else(|| std::env::var("DATABASE_URL").ok())
         .unwrap_or_default();
-    if !db_url.is_empty()
-        && let Err(e) = config.override_from_db(&db_url).await
-    {
-        warn!("从数据库加载 MTA 配置失败（将使用环境变量默认值）: {e}");
+    if !db_url.is_empty() {
+        config.override_from_db(&db_url).await?;
+    }
+    if config.downstream.host.trim().is_empty() {
+        anyhow::bail!(
+            "Configure MTA_DOWNSTREAM_HOST or the inbound relay host in deployment settings"
+        );
     }
     let config = Arc::new(config);
     info!("MTA configuration loaded");
@@ -96,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
     let db = VigilDb::new(&db_url).await?;
     info!("Database connected");
 
-    let pipeline_config = load_pipeline_config(&db).await;
+    let pipeline_config = load_pipeline_config(&db).await?;
 
     // db (engine take ownership)
     let quarantine_db = db.clone();
@@ -124,6 +130,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&relay)
     };
     let db = Arc::new(quarantine_db);
+    let audit = Arc::new(AuditOutbox::from_env().await?);
+    tokio::spawn(Arc::clone(&audit).run(Arc::clone(&db)));
     let authentication = Arc::new(AuthenticationVerifier::new());
 
     // TLS acceptor ()
@@ -133,18 +141,64 @@ async fn main() -> anyhow::Result<()> {
         .map(tls::build_tls_acceptor)
         .transpose()?;
 
-    // -- Redis subscription: hot-reload whitelist/IOC caches --
+    // Bind every configured listener before publishing a healthy heartbeat.
+    let smtp_listener = TcpListener::bind(config.listen_smtp)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to bind SMTP listener at {}: {error}",
+                config.listen_smtp
+            )
+        })?;
+    let smtps_listener = if let Some(address) = config.listen_smtps {
+        Some(TcpListener::bind(address).await.map_err(|error| {
+            anyhow::anyhow!("Failed to bind SMTPS listener at {address}: {error}")
+        })?)
+    } else {
+        None
+    };
+
+    // Redis commands and durable historical/quarantine rescans.
+
     let redis_url = config.redis_url.clone().unwrap_or_default();
     if !redis_url.is_empty() {
-        let eng = engine.clone();
-        let reload_db = db.clone();
+        let eng = Arc::clone(&engine);
+        let rescan_db = Arc::clone(&db);
+        let mut mq_config = MqConfig::from_env();
+        mq_config.redis_url = redis_url.clone();
         tokio::spawn(async move {
-            if let Err(e) = redis_reload_loop(&redis_url, &eng, &reload_db).await {
-                error!("Redis reload subscription failed: {e}");
+            vigilyx_engine::rescan::run_rescan_worker(&rescan_db, &eng, MqClient::new(mq_config))
+                .await;
+        });
+
+        let eng = Arc::clone(&engine);
+        let reload_db = Arc::clone(&db);
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = redis_reload_loop(&redis_url, &eng, &reload_db).await {
+                    error!(%error, "Redis reload subscription failed");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         });
     } else {
-        warn!("REDIS_URL not configured, config hot-reload disabled for MTA engine");
+        warn!(
+            "REDIS_URL not configured; quarantine release rescans and config reload are unavailable"
+        );
+    }
+
+    {
+        let db = Arc::clone(&db);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(error) = db.quarantine_cleanup_expired().await {
+                    warn!(%error, "Quarantine cleanup failed");
+                }
+            }
+        });
     }
 
     // (SMTP + SMTPS,)
@@ -159,7 +213,8 @@ async fn main() -> anyhow::Result<()> {
     );
     let per_ip_limiter = Arc::new(PerIpLimiter::new(max_connections_per_ip));
 
-    let mut tasks = Vec::new();
+    let mut listeners = JoinSet::new();
+    let drain = listener::SmtpDrain::default();
 
     // SMTP (+ STARTTLS)
     {
@@ -173,19 +228,30 @@ async fn main() -> anyhow::Result<()> {
         let tls = tls_acceptor.clone();
         let met = Arc::clone(&verdict_metrics);
         let auth = Arc::clone(&authentication);
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) =
-                listener::run_smtp_listener(cfg, eng, rl, orl, d, ac, ipl, tls, met, auth).await
-            {
-                error!("SMTP listener error: {e}");
-            }
-        }));
+        let audit = Arc::clone(&audit);
+        let drain = drain.clone();
+        listeners.spawn(async move {
+            listener::run_smtp_listener(
+                smtp_listener,
+                drain,
+                cfg,
+                eng,
+                rl,
+                orl,
+                d,
+                ac,
+                ipl,
+                tls,
+                met,
+                auth,
+                audit,
+            )
+            .await
+        });
     }
 
     // SMTPS (TLS, 465)
-    if config.listen_smtps.is_some()
-        && let Some(ref acceptor) = tls_acceptor
-    {
+    if let (Some(smtps_listener), Some(acceptor)) = (smtps_listener, tls_acceptor) {
         let cfg = Arc::clone(&config);
         let eng = Arc::clone(&engine);
         let rl = Arc::clone(&relay);
@@ -193,16 +259,28 @@ async fn main() -> anyhow::Result<()> {
         let d = Arc::clone(&db);
         let ac = Arc::clone(&active_connections);
         let ipl = Arc::clone(&per_ip_limiter);
-        let tls = acceptor.clone();
         let met = Arc::clone(&verdict_metrics);
         let auth = Arc::clone(&authentication);
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) =
-                listener::run_smtps_listener(cfg, eng, rl, orl, d, ac, ipl, tls, met, auth).await
-            {
-                error!("SMTPS listener error: {e}");
-            }
-        }));
+        let audit = Arc::clone(&audit);
+        let drain = drain.clone();
+        listeners.spawn(async move {
+            listener::run_smtps_listener(
+                smtps_listener,
+                drain,
+                cfg,
+                eng,
+                rl,
+                orl,
+                d,
+                ac,
+                ipl,
+                acceptor,
+                met,
+                auth,
+                audit,
+            )
+            .await
+        });
     }
 
     // 状态上报：MTA 状态 + inline 判定计数推送到 API（/api/system/mta）
@@ -214,51 +292,69 @@ async fn main() -> anyhow::Result<()> {
         let report_config = Arc::clone(&config);
         let report_ac = Arc::clone(&active_connections);
         let report_metrics = Arc::clone(&verdict_metrics);
-        tasks.push(tokio::spawn(async move {
-            mta_status_report_loop(api_url, report_config, report_ac, report_metrics).await;
-        }));
+        tokio::spawn(mta_status_report_loop(
+            api_url,
+            report_config,
+            report_ac,
+            report_metrics,
+        ));
     }
 
     info!("Vigilyx MTA proxy running");
 
-    for task in tasks {
-        task.await?;
-    }
+    let status = tokio::select! {
+        signal = shutdown_signal() => signal.map_err(anyhow::Error::from),
+        result = listeners.join_next() => match result {
+            Some(Ok(Err(err))) => Err(err),
+            Some(Err(err)) => Err(err.into()),
+            _ => Err(anyhow::anyhow!("An MTA listener stopped unexpectedly")),
+        },
+    };
 
-    Ok(())
+    // The accept loops own only their listening sockets. Accepted SMTP
+    // sessions are tracked independently through their final audit and reply.
+    listeners.shutdown().await;
+    info!("SMTP listeners closed; draining active transactions");
+    if tokio::time::timeout(Duration::from_secs(90), drain.finish())
+        .await
+        .is_err()
+    {
+        anyhow::bail!(
+            "SMTP drain deadline expired with {} connection(s) active",
+            active_connections.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+    info!("SMTP connections drained");
+    status
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! { result = tokio::signal::ctrl_c() => result, _ = term.recv() => Ok(()) }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 /// Load the same pipeline contract used by the standalone engine.
-async fn load_pipeline_config(db: &VigilDb) -> PipelineConfig {
-    match db.get_config("security_pipeline").await {
-        Ok(Some(json)) => match serde_json::from_str::<PipelineConfig>(&json) {
-            Ok(mut config) => {
-                info!("从数据库加载安全 Pipeline 配置 (MTA)");
-
-                let added = config.merge_default_modules();
-                if !added.is_empty() {
-                    info!("MTA 自动合并新模块到 Pipeline: {:?}", added);
-                }
-
-                if let Some(violations) = config.repair_unsafe_verdict_config() {
-                    warn!(
-                        violations = ?violations,
-                        "MTA DB-stored VerdictConfig failed validation, falling back to safe defaults"
-                    );
-                }
-
-                config
-            }
-            Err(e) => {
-                error!("Pipeline config parse failed: {e}, using defaults");
-                PipelineConfig::default()
-            }
-        },
-        _ => {
-            info!("No pipeline config in DB, using defaults");
-            PipelineConfig::default()
-        }
+async fn load_pipeline_config(db: &VigilDb) -> anyhow::Result<PipelineConfig> {
+    let Some(json) = db.get_config("security_pipeline").await? else {
+        return Ok(PipelineConfig::default());
+    };
+    let mut config: PipelineConfig = serde_json::from_str(&json)?;
+    let added = config.merge_default_modules();
+    if !added.is_empty() {
+        info!(?added, "Merged new security modules for MTA");
     }
+    if let Some(violations) = config.repair_unsafe_verdict_config() {
+        warn!(
+            ?violations,
+            "Invalid MTA verdict parameters were replaced with safe defaults"
+        );
+    }
+    Ok(config)
 }
 
 /// Redis subscription loop: listen for ENGINE_CMD_RELOAD and hot-reload whitelist/IOC caches.

@@ -8,14 +8,19 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+use tokio::time::Duration;
 use tracing::warn;
 use uuid::Uuid;
+use vigilyx_core::models::{EmailSession, Protocol};
 use vigilyx_core::security::ThreatLevel;
 use vigilyx_db::mq::{RescanSessionReference, streams};
-use vigilyx_db::security::quarantine::QuarantineEntry;
-use vigilyx_mta::config::MtaConfig;
+use vigilyx_db::security::quarantine::{QuarantineEntry, QuarantineReleaseRescanResult};
+use vigilyx_engine::rescan::quarantine_content_sha256;
+use vigilyx_mta::config::MtaRelayConfig;
+use vigilyx_mta::dlp::{DlpAction, DlpConfig, DlpInspection, outbound_dlp_scan_is_clean};
 use vigilyx_mta::relay::downstream::{DownstreamRelay, RelayResult};
+use vigilyx_mta::server::listener::run_dlp_scan_bounded;
 use vigilyx_parser::MimeParser;
 
 use super::super::{ApiResponse, clamp_i64_pagination, privacy};
@@ -91,52 +96,109 @@ fn release_requires_outbound_relay(entry: &QuarantineEntry) -> bool {
     }
 }
 
-async fn load_release_relays() -> Result<(DownstreamRelay, Option<DownstreamRelay>), String> {
-    let mut config =
-        MtaConfig::from_env().map_err(|e| format!("Failed to load MTA release config: {e}"))?;
-    let db_url = config.database_url.clone();
-    if !db_url.is_empty()
-        && let Err(error) = config.override_from_db(&db_url).await
-    {
-        warn!(error = %error, "Failed to load MTA DB overrides for quarantine release; falling back to env defaults");
-    }
-
-    let downstream = DownstreamRelay::new(&config.downstream)
+async fn load_release_config(state: &AppState) -> Result<MtaRelayConfig, String> {
+    let mut config = MtaRelayConfig::from_env()
+        .map_err(|error| format!("Failed to load MTA release config: {error}"))?;
+    if let Some(raw) = state
+        .engine_db
+        .get_config("deployment_mode")
         .await
-        .map_err(|e| format!("Failed to initialize downstream relay: {e}"))?;
-    let outbound = match config.outbound.as_ref() {
-        Some(outbound_cfg) => Some(
-            DownstreamRelay::new(outbound_cfg)
-                .await
-                .map_err(|e| format!("Failed to initialize outbound relay: {e}"))?,
-        ),
-        None => None,
-    };
-
-    Ok((downstream, outbound))
+        .map_err(|error| format!("Failed to load current MTA deployment settings: {error}"))?
+    {
+        config
+            .apply_saved_config(&raw)
+            .map_err(|error| format!("Invalid saved MTA deployment settings: {error}"))?;
+    }
+    Ok(config)
 }
 
-async fn relay_quarantine_release(
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseDlpDecision {
+    Allow,
+    AllowAndAlert,
+    Hold(&'static str),
+}
+
+fn decide_release_dlp(inspection: &DlpInspection, config: &DlpConfig) -> ReleaseDlpDecision {
+    if !inspection.complete {
+        return ReleaseDlpDecision::Hold("outbound DLP inspection is incomplete");
+    }
+    if outbound_dlp_scan_is_clean(inspection, config.min_level) {
+        return ReleaseDlpDecision::Allow;
+    }
+    match config.action {
+        DlpAction::AllowAndAlert => ReleaseDlpDecision::AllowAndAlert,
+        DlpAction::Block | DlpAction::Quarantine => {
+            ReleaseDlpDecision::Hold("current outbound DLP policy does not permit this delivery")
+        }
+    }
+}
+
+enum ReleasePreparation {
+    Ready {
+        relay: Box<DownstreamRelay>,
+        dlp_alert: bool,
+    },
+    Held(&'static str),
+}
+
+async fn prepare_release(
+    state: &AppState,
     entry: &QuarantineEntry,
     raw_eml: &[u8],
-) -> Result<RelayResult, String> {
-    let (downstream, outbound) = load_release_relays().await?;
-    let relay = if release_requires_outbound_relay(entry) {
-        outbound
+) -> Result<ReleasePreparation, String> {
+    let config = load_release_config(state).await?;
+    let route = if release_requires_outbound_relay(entry) {
+        config
+            .outbound
             .as_ref()
-            .ok_or_else(|| "Outbound relay is not configured; refusing release".to_string())?
+            .ok_or("Outbound relay is not configured; refusing release")?
     } else {
-        &downstream
+        &config.downstream
     };
+    let dlp = inspect_release_dlp(entry, raw_eml, &config.dlp).await;
+    if let ReleaseDlpDecision::Hold(reason) = dlp {
+        return Ok(ReleasePreparation::Held(reason));
+    }
+    let relay = DownstreamRelay::new(route)
+        .await
+        .map_err(|error| format!("Failed to initialize the selected release relay: {error}"))?;
+    Ok(ReleasePreparation::Ready {
+        relay: Box::new(relay),
+        dlp_alert: dlp == ReleaseDlpDecision::AllowAndAlert,
+    })
+}
 
-    Ok(relay
-        .relay_from(
-            entry.mail_from.as_deref(),
-            &entry.rcpt_to,
-            raw_eml,
-            entry.client_ip.as_deref(),
-        )
-        .await)
+async fn inspect_release_dlp(
+    entry: &QuarantineEntry,
+    raw_eml: &[u8],
+    config: &DlpConfig,
+) -> ReleaseDlpDecision {
+    if !config.enabled || !release_requires_outbound_relay(entry) {
+        return ReleaseDlpDecision::Allow;
+    }
+    let Ok(content) = MimeParser::new().parse(raw_eml) else {
+        return ReleaseDlpDecision::Hold("stored message could not be parsed for outbound DLP");
+    };
+    let mut session = EmailSession::new(
+        Protocol::Smtp,
+        entry.client_ip.as_deref().unwrap_or("unknown").to_string(),
+        0,
+        "unknown".into(),
+        25,
+    );
+    session.subject = entry.subject.clone().or_else(|| {
+        content
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("subject"))
+            .map(|(_, value)| vigilyx_parser::mime::decode_rfc2047(value))
+    });
+    session.mail_from = entry.mail_from.clone();
+    session.rcpt_to = entry.rcpt_to.clone();
+    session.content = content;
+    let inspection = run_dlp_scan_bounded(&session).await;
+    decide_release_dlp(&inspection, config)
 }
 
 /// Default maximum time to wait for the pre-release rescan verdict before
@@ -150,7 +212,7 @@ const RELEASE_RESCAN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 fn parse_release_rescan_timeout(raw: Option<&str>) -> Duration {
     raw.and_then(|value| value.parse::<u64>().ok())
         .filter(|secs| *secs > 0)
-        .map(Duration::from_secs)
+        .map(|secs| Duration::from_secs(secs.min(120)))
         .unwrap_or(Duration::from_secs(DEFAULT_RELEASE_RESCAN_TIMEOUT_SECS))
 }
 
@@ -164,6 +226,8 @@ enum ReleaseScanOutcome {
     Clear(String),
     /// Rescan verdict is High or above; the release must be blocked.
     Blocked(String),
+    /// The worker returned a result for these bytes with inadequate coverage.
+    Incomplete,
 }
 
 /// Decide whether a rescan verdict allows the release to proceed.
@@ -186,6 +250,23 @@ fn parse_release_threat_level(value: &str) -> Option<ThreatLevel> {
     }
 }
 
+fn validate_release_scan(
+    result: &QuarantineReleaseRescanResult,
+    content_sha256: &str,
+) -> Result<ReleaseScanOutcome, String> {
+    if result.content_sha256 != content_sha256 {
+        return Err("Release rescan is for different stored message bytes".to_string());
+    }
+    if !result.inspection_complete {
+        return Ok(ReleaseScanOutcome::Incomplete);
+    }
+    let verdict_id = Uuid::parse_str(&result.verdict_id)
+        .map_err(|_| "Release rescan returned an invalid verdict id".to_string())?;
+    let threat_level = parse_release_threat_level(&result.threat_level)
+        .ok_or_else(|| "Release rescan returned an invalid threat level".to_string())?;
+    Ok(release_scan_decision(verdict_id, threat_level))
+}
+
 /// Re-run the engine on the exact stored message before any delivery.
 ///
 /// Without this gate the quarantined raw_eml would reach the recipient inbox
@@ -199,12 +280,13 @@ fn parse_release_threat_level(value: &str) -> Option<ThreatLevel> {
 /// handler then polls the quarantine row for a result bound to the unique
 /// release request and exact raw-message hash.
 ///
-/// Fail-closed: any channel/engine error, parse failure or timeout returns
-/// `Err` and the caller must refuse the release.
+/// A confirmed parse or inspection gap keeps the original quarantined.
+/// Channel errors and timeouts return `Err` for temporary failure.
 async fn rescan_before_release(
     state: &AppState,
     entry: &QuarantineEntry,
     release_request_id: Uuid,
+    content_sha256: &str,
 ) -> Result<ReleaseScanOutcome, String> {
     let session_id = Uuid::parse_str(&entry.session_id)
         .map_err(|_| "Quarantine entry has an invalid session id".to_string())?;
@@ -213,52 +295,52 @@ async fn rescan_before_release(
         return Err("Engine rescan channel is unavailable (Redis not connected)".to_string());
     };
 
-    mq.xadd(
-        streams::RESCAN_REQUESTS,
-        &RescanSessionReference::for_quarantine(
-            session_id,
-            release_request_id,
-            entry.id.clone(),
-            // A5: carry the real client IP so the rescan verdict keeps
-            // IP-reputation signals and cannot degrade below the release gate.
-            entry.client_ip.clone(),
+    let timeout = release_rescan_timeout();
+    tokio::time::timeout(timeout, async {
+        // Reconnection, stream publication and database reads share the same
+        // budget. A late queue entry cannot authorize a rolled-back claim.
+        mq.xadd(
+            streams::RESCAN_REQUESTS,
+            &RescanSessionReference::for_quarantine(
+                session_id,
+                release_request_id,
+                entry.id.clone(),
+                entry.client_ip.clone(),
+            ),
+        )
+        .await
+        .map_err(|e| format!("Failed to submit release rescan to engine: {e}"))?;
+
+        let request = release_request_id.to_string();
+        loop {
+            let result = state
+                .db
+                .quarantine_release_rescan_result(&entry.id, &request)
+                .await
+                .map_err(|e| format!("Failed to poll release rescan verdict: {e}"))?;
+            if let Some(result) = result {
+                return validate_release_scan(&result, content_sha256);
+            }
+            tokio::time::sleep(RELEASE_RESCAN_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "Engine rescan did not produce a verdict within {}s",
+            timeout.as_secs()
+        )
+    })?
+}
+
+fn release_claim_conflict() -> Response {
+    (
+        StatusCode::CONFLICT,
+        ApiResponse::<serde_json::Value>::err(
+            "Quarantine release authorization expired or changed",
         ),
     )
-    .await
-    .map_err(|e| format!("Failed to submit release rescan to engine: {e}"))?;
-
-    let release_request_id_text = release_request_id.to_string();
-    let timeout = release_rescan_timeout();
-    let deadline = Instant::now() + timeout;
-    loop {
-        let result = state
-            .db
-            .quarantine_release_rescan_result(&entry.id, &release_request_id_text)
-            .await
-            .map_err(|e| format!("Failed to poll release rescan verdict: {e}"))?;
-        if let Some(result) = result {
-            let verdict_id = Uuid::parse_str(&result.verdict_id)
-                .map_err(|_| "Release rescan returned an invalid verdict id".to_string())?;
-            let threat_level = parse_release_threat_level(&result.threat_level)
-                .ok_or_else(|| "Release rescan returned an invalid threat level".to_string())?;
-            if result.content_sha256.len() != 64
-                || !result
-                    .content_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit())
-            {
-                return Err("Release rescan returned an invalid content hash".to_string());
-            }
-            return Ok(release_scan_decision(verdict_id, threat_level));
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "Engine rescan did not produce a verdict within {}s",
-                timeout.as_secs()
-            ));
-        }
-        tokio::time::sleep(RELEASE_RESCAN_POLL_INTERVAL).await;
-    }
+        .into_response()
 }
 
 fn release_conflict_response(status: Option<&str>) -> Response {
@@ -275,6 +357,18 @@ fn release_conflict_response(status: Option<&str>) -> Response {
             ApiResponse::<serde_json::Value>::err(
                 "Quarantine entry is already being released by another request",
             ),
+        )
+            .into_response(),
+        Some("release_uncertain") => (
+            StatusCode::CONFLICT,
+            ApiResponse::<serde_json::Value>::err(
+                "Delivery outcome is uncertain and requires reconciliation",
+            ),
+        )
+            .into_response(),
+        Some("quarantined") => (
+            StatusCode::CONFLICT,
+            ApiResponse::<serde_json::Value>::err("Quarantine entry has expired"),
         )
             .into_response(),
         Some("release_blocked") => (
@@ -306,20 +400,28 @@ async fn rollback_failed_release(
         .await
     {
         Ok(true) => Ok(()),
-        Ok(false) => {
-            let rollback_error =
-                format!("Release rollback lost ownership for quarantine entry {id}");
-            Err(ApiResponse::<serde_json::Value>::server_error(
-                &rollback_error,
-                "Failed to restore quarantine state after release relay failure",
-            )
-            .into_response())
-        }
+        Ok(false) => Err(release_claim_conflict()),
         Err(e) => Err(ApiResponse::<serde_json::Value>::server_error(
             &e,
             "Failed to restore quarantine state after release relay failure",
         )
         .into_response()),
+    }
+}
+
+async fn mark_release_uncertain(
+    state: &AppState,
+    id: &str,
+    release_request_id: &str,
+    operator: &str,
+    reason: &str,
+) {
+    if let Err(error) = state
+        .db
+        .quarantine_mark_release_uncertain(id, release_request_id, operator, reason)
+        .await
+    {
+        warn!(quarantine_id = %id, %error, "Unable to persist release uncertainty; stale-claim cleanup will hold the item");
     }
 }
 
@@ -368,6 +470,11 @@ pub async fn quarantine_stats(State(state): State<Arc<AppState>>) -> impl IntoRe
         .quarantine_count(Some("releasing"))
         .await
         .unwrap_or(0);
+    let release_uncertain = state
+        .db
+        .quarantine_count(Some("release_uncertain"))
+        .await
+        .unwrap_or(0);
     let released = state
         .db
         .quarantine_count(Some("released"))
@@ -378,6 +485,7 @@ pub async fn quarantine_stats(State(state): State<Arc<AppState>>) -> impl IntoRe
     ApiResponse::ok(serde_json::json!({
         "quarantined": quarantined,
         "releasing": releasing,
+        "release_uncertain": release_uncertain,
         "released": released,
         "total": total,
     }))
@@ -483,6 +591,9 @@ pub async fn preview_quarantine(
     ApiResponse::ok(preview).into_response()
 }
 
+// Bound the number of stored messages loaded into API memory at once.
+static QUARANTINE_RELEASE_SLOTS: Semaphore = Semaphore::const_new(8);
+
 /// POST /security/quarantine/:id/release
 pub async fn release_quarantine(
     State(state): State<Arc<AppState>>,
@@ -490,6 +601,13 @@ pub async fn release_quarantine(
     Path(id): Path<String>,
     Json(_body): Json<ReleaseRequest>,
 ) -> impl IntoResponse {
+    let Ok(_release_slot) = QUARANTINE_RELEASE_SLOTS.try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiResponse::<serde_json::Value>::err("Quarantine release capacity is busy"),
+        )
+            .into_response();
+    };
     // SEC: Use authenticated username from JWT, never trust client-supplied released_by
     let released_by = user.username.clone();
     let release_request_id = Uuid::new_v4();
@@ -526,91 +644,58 @@ pub async fn release_quarantine(
     // SEC: the stored raw message must pass a fresh engine verdict before it
     // is allowed anywhere near a recipient inbox — the release click is the
     // last enforcement point against social-engineered analysts. Fail-closed:
-    // any engine/channel error or timeout returns the entry to `quarantined`
-    // and refuses the release with 503.
-    let rescan_verdict_id =
-        match rescan_before_release(state.as_ref(), &entry, release_request_id).await {
-            Ok(ReleaseScanOutcome::Clear(verdict_id)) => verdict_id,
-            Ok(ReleaseScanOutcome::Blocked(reason)) => {
-                match state
-                    .db
-                    .quarantine_mark_release_blocked(&id, &release_request_id_text)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return ApiResponse::<serde_json::Value>::server_error(
-                            &"Release rollback lost ownership for quarantine entry",
-                            "Failed to mark quarantine entry as release-blocked",
-                        )
-                        .into_response();
-                    }
-                    Err(e) => {
-                        return ApiResponse::<serde_json::Value>::server_error(
-                            &e,
-                            "Failed to mark quarantine entry as release-blocked",
-                        )
-                        .into_response();
-                    }
-                }
-                crate::handlers::spawn_audit_log(
-                    state.engine_db.clone(),
-                    released_by.clone(),
-                    "release_quarantine_blocked",
-                    Some("security"),
-                    Some(id.clone()),
-                    Some(reason.clone()),
-                );
-                return (
-                    StatusCode::CONFLICT,
-                    ApiResponse::<serde_json::Value>::err(format!(
-                        "Release blocked: rescan verdict is {reason}"
-                    )),
-                )
-                    .into_response();
-            }
-            Err(msg) => {
-                if let Err(response) =
-                    rollback_failed_release(state.as_ref(), &id, &release_request_id).await
-                {
-                    return response;
-                }
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    ApiResponse::<serde_json::Value>::err(format!(
-                        "Release requires a fresh engine verdict, which is unavailable: {msg}"
-                    )),
-                )
-                    .into_response();
-            }
-        };
-
-    match relay_quarantine_release(&entry, &raw_eml).await {
-        Ok(RelayResult::Accepted) => {}
-        Ok(RelayResult::TempFail(msg)) | Ok(RelayResult::ConnError(msg)) => {
-            if let Err(response) =
-                rollback_failed_release(state.as_ref(), &id, &release_request_id).await
-            {
+    // The result must cover the exact original. A confirmed coverage gap or a
+    // dependency failure returns the entry to `quarantined`.
+    let content_sha256 = quarantine_content_sha256(&raw_eml);
+    let rescan_verdict_id = match rescan_before_release(
+        state.as_ref(),
+        &entry,
+        release_request_id,
+        &content_sha256,
+    )
+    .await
+    {
+        Ok(ReleaseScanOutcome::Clear(verdict_id)) => verdict_id,
+        Ok(ReleaseScanOutcome::Incomplete) => {
+            if let Err(response) = rollback_failed_release(&state, &id, &release_request_id).await {
                 return response;
             }
             return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                ApiResponse::<serde_json::Value>::err(format!(
-                    "Failed to forward released message: {msg}"
-                )),
-            )
-                .into_response();
+                StatusCode::CONFLICT,
+                ApiResponse::<serde_json::Value>::err(
+                    "Release refused because the original message did not complete mandatory inspection",
+                ),
+            ).into_response();
         }
-        Ok(RelayResult::PermFail(msg)) => {
-            if let Err(response) =
-                rollback_failed_release(state.as_ref(), &id, &release_request_id).await
+
+        Ok(ReleaseScanOutcome::Blocked(reason)) => {
+            match state
+                .db
+                .quarantine_mark_release_blocked(&id, &release_request_id_text)
+                .await
             {
-                return response;
+                Ok(true) => {}
+                Ok(false) => return release_claim_conflict(),
+                Err(e) => {
+                    return ApiResponse::<serde_json::Value>::server_error(
+                        &e,
+                        "Failed to mark quarantine entry as release-blocked",
+                    )
+                    .into_response();
+                }
             }
+            crate::handlers::spawn_audit_log(
+                state.engine_db.clone(),
+                released_by.clone(),
+                "release_quarantine_blocked",
+                Some("security"),
+                Some(id.clone()),
+                Some(reason.clone()),
+            );
             return (
-                StatusCode::BAD_GATEWAY,
+                StatusCode::CONFLICT,
                 ApiResponse::<serde_json::Value>::err(format!(
-                    "Downstream relay rejected released message: {msg}"
+                    "Release blocked: rescan verdict is {reason}"
                 )),
             )
                 .into_response();
@@ -622,8 +707,145 @@ pub async fn release_quarantine(
                 return response;
             }
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ApiResponse::<serde_json::Value>::err(msg),
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiResponse::<serde_json::Value>::err(format!(
+                    "Release requires a fresh engine verdict, which is unavailable: {msg}"
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let (relay, dlp_alert) = match prepare_release(&state, &entry, &raw_eml).await {
+        Ok(ReleasePreparation::Ready { relay, dlp_alert }) => (relay, dlp_alert),
+        Ok(ReleasePreparation::Held(reason)) => {
+            if let Err(response) = rollback_failed_release(&state, &id, &release_request_id).await {
+                return response;
+            }
+            crate::handlers::spawn_audit_log(
+                state.engine_db.clone(),
+                released_by.clone(),
+                "release_quarantine_dlp_held",
+                Some("security"),
+                Some(id.clone()),
+                Some(reason.to_string()),
+            );
+            return (
+                StatusCode::CONFLICT,
+                ApiResponse::<serde_json::Value>::err(reason),
+            )
+                .into_response();
+        }
+        Err(message) => {
+            if let Err(response) = rollback_failed_release(&state, &id, &release_request_id).await {
+                return response;
+            }
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiResponse::<serde_json::Value>::err(message),
+            )
+                .into_response();
+        }
+    };
+
+    // Enter the durable send phase only after scan, DLP, and route checks.
+    // Recovery can retry a crashed scan but cannot automatically resend after
+    // the SMTP delivery may have taken place.
+    match state
+        .db
+        .quarantine_begin_release_delivery(&id, &release_request_id_text, &content_sha256)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return release_claim_conflict(),
+        Err(error) => {
+            return ApiResponse::<serde_json::Value>::server_error(
+                &error,
+                "Could not reserve quarantine delivery",
+            )
+            .into_response();
+        }
+    }
+    if dlp_alert {
+        crate::handlers::spawn_audit_log(
+            state.engine_db.clone(),
+            released_by.clone(),
+            "release_quarantine_dlp_alert",
+            Some("security"),
+            Some(id.clone()),
+            Some("Current outbound DLP policy allowed delivery with an alert".into()),
+        );
+    }
+    match relay
+        .relay_from(
+            entry.mail_from.as_deref(),
+            &entry.rcpt_to,
+            &raw_eml,
+            entry.client_ip.as_deref(),
+        )
+        .await
+    {
+        RelayResult::Accepted => {}
+        RelayResult::DeliveryUncertain(message) => {
+            mark_release_uncertain(
+                &state,
+                &id,
+                &release_request_id_text,
+                &released_by,
+                "Downstream acceptance could not be confirmed",
+            )
+            .await;
+            warn!(quarantine_id = %id, %message, "Quarantine release downstream acknowledgment is uncertain");
+            return (
+                StatusCode::CONFLICT,
+                ApiResponse::<serde_json::Value>::err(
+                    "Delivery outcome is uncertain. Confirm downstream delivery before reconciliation."
+                ),
+            ).into_response();
+        }
+        RelayResult::RecipientConflict(message) => {
+            match state
+                .db
+                .quarantine_hold_release_recipients(&id, &release_request_id_text, &message)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return release_claim_conflict(),
+                Err(error) => {
+                    return ApiResponse::<serde_json::Value>::server_error(
+                        &error,
+                        "Could not save the latest downstream recipient replies",
+                    )
+                    .into_response();
+                }
+            }
+            return (
+                StatusCode::CONFLICT,
+                ApiResponse::<serde_json::Value>::err(message),
+            )
+                .into_response();
+        }
+        RelayResult::TempFail(message) | RelayResult::ConnError(message) => {
+            if let Err(response) = rollback_failed_release(&state, &id, &release_request_id).await {
+                return response;
+            }
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiResponse::<serde_json::Value>::err(format!(
+                    "Failed to forward released message: {message}"
+                )),
+            )
+                .into_response();
+        }
+        RelayResult::PermFail(message) => {
+            if let Err(response) = rollback_failed_release(&state, &id, &release_request_id).await {
+                return response;
+            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                ApiResponse::<serde_json::Value>::err(format!(
+                    "Downstream relay rejected released message: {message}"
+                )),
             )
                 .into_response();
         }
@@ -670,18 +892,68 @@ pub async fn release_quarantine(
             )
                 .into_response()
         }
-        Ok(false) => (
-            StatusCode::CONFLICT,
-            ApiResponse::<serde_json::Value>::err(
-                "Message was forwarded, but release finalization failed; entry remains locked to prevent duplicate delivery",
-            ),
+        result => {
+            warn!(quarantine_id = %id, ?result, "Downstream accepted the release, but its database finalization failed");
+            mark_release_uncertain(
+                &state,
+                &id,
+                &release_request_id_text,
+                &released_by,
+                "Downstream accepted but finalization failed",
+            )
+            .await;
+            (
+                StatusCode::CONFLICT,
+                ApiResponse::<serde_json::Value>::err(
+                    "Downstream accepted the message, but release finalization could not be confirmed. The item is held for reconciliation.",
+                ),
+            ).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryConfirmation {
+    Delivered,
+    NotDelivered,
+}
+
+#[derive(Deserialize)]
+pub struct ReconcileRequest {
+    attempt: String,
+    outcome: DeliveryConfirmation,
+    evidence: String,
+}
+
+/// Record a downstream operator's confirmation. This endpoint never sends mail.
+pub async fn reconcile_quarantine(
+    State(state): State<Arc<AppState>>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    Json(request): Json<ReconcileRequest>,
+) -> Response {
+    let evidence = request.evidence.trim();
+    if evidence.is_empty()
+        || evidence.chars().count() > 512
+        || evidence.chars().any(char::is_control)
+    {
+        return ApiResponse::<serde_json::Value>::bad_request(
+            "Enter a single-line downstream confirmation reference of 1–512 characters",
         )
-            .into_response(),
-        Err(e) => ApiResponse::<serde_json::Value>::server_error(
-            &e,
-            "Released message was forwarded but database finalization failed; entry remains in releasing state",
-        )
-        .into_response(),
+        .into_response();
+    }
+    let delivered = matches!(request.outcome, DeliveryConfirmation::Delivered);
+    match state.db.quarantine_reconcile_release(&id, &request.attempt, delivered, &user.username, evidence).await {
+        Ok(true) => ApiResponse::ok(serde_json::json!({
+            "id": id, "status": if delivered { "released" } else { "quarantined" }
+        })).into_response(),
+        Ok(false) => (StatusCode::CONFLICT, ApiResponse::<serde_json::Value>::err(
+            "This delivery attempt is no longer awaiting reconciliation. Refresh the quarantine list."
+        )).into_response(),
+        Err(error) => ApiResponse::<serde_json::Value>::server_error(
+            &error, "Failed to record downstream delivery confirmation"
+        ).into_response()
     }
 }
 
@@ -709,10 +981,10 @@ pub async fn delete_quarantine(
         }
         Ok(false) => ApiResponse::<serde_json::Value>::not_found("Quarantine entry not found")
             .into_response(),
-        Err(e) if e.to_string().contains("currently being released") => (
+        Err(e) if e.to_string().contains("cannot be deleted") => (
             StatusCode::CONFLICT,
             ApiResponse::<serde_json::Value>::err(
-                "Entry is currently being released and cannot be deleted",
+                "Entry has outstanding delivery custody and cannot be deleted",
             ),
         )
             .into_response(),
@@ -728,6 +1000,9 @@ mod tests {
     #[test]
     fn default_quarantine_redaction_keeps_masked_mailbox_context_only() {
         let entry = QuarantineEntry {
+            recipient_hold_reason: None,
+            delivery_custody: false,
+            reconciliation_attempt: None,
             id: "q-1".to_string(),
             session_id: "s-1".to_string(),
             verdict_id: Some("v-1".to_string()),
@@ -758,6 +1033,9 @@ mod tests {
     #[test]
     fn quarantine_redaction_is_idempotent_for_already_masked_mailboxes() {
         let entry = QuarantineEntry {
+            recipient_hold_reason: None,
+            delivery_custody: false,
+            reconciliation_attempt: None,
             id: "q-2".to_string(),
             session_id: "s-2".to_string(),
             verdict_id: None,
@@ -785,6 +1063,9 @@ mod tests {
     #[test]
     fn release_uses_persisted_outbound_direction_even_without_dlp_reason_prefix() {
         let entry = QuarantineEntry {
+            recipient_hold_reason: None,
+            delivery_custody: false,
+            reconciliation_attempt: None,
             id: "q-outbound".to_string(),
             session_id: "s-outbound".to_string(),
             verdict_id: None,
@@ -809,6 +1090,9 @@ mod tests {
     #[test]
     fn release_keeps_legacy_dlp_prefix_compatibility_for_unknown_direction() {
         let entry = QuarantineEntry {
+            recipient_hold_reason: None,
+            delivery_custody: false,
+            reconciliation_attempt: None,
             id: "q-legacy".to_string(),
             session_id: "s-legacy".to_string(),
             verdict_id: None,
@@ -833,6 +1117,9 @@ mod tests {
     #[test]
     fn release_does_not_override_persisted_inbound_direction_from_reason_text() {
         let entry = QuarantineEntry {
+            recipient_hold_reason: None,
+            delivery_custody: false,
+            reconciliation_attempt: None,
             id: "q-inbound".to_string(),
             session_id: "s-inbound".to_string(),
             verdict_id: None,
@@ -875,6 +1162,57 @@ mod tests {
     }
 
     #[test]
+    fn exact_complete_release_verdict_is_required() {
+        let fingerprint = quarantine_content_sha256(b"stored email");
+        let mut row = QuarantineReleaseRescanResult {
+            verdict_id: Uuid::new_v4().to_string(),
+            threat_level: "safe".into(),
+            content_sha256: fingerprint.clone(),
+            inspection_complete: false,
+        };
+        assert!(matches!(
+            validate_release_scan(&row, &fingerprint),
+            Ok(ReleaseScanOutcome::Incomplete)
+        ));
+        let unscannable_original = QuarantineReleaseRescanResult {
+            verdict_id: String::new(),
+            threat_level: String::new(),
+            ..row.clone()
+        };
+        assert!(matches!(
+            validate_release_scan(&unscannable_original, &fingerprint),
+            Ok(ReleaseScanOutcome::Incomplete)
+        ));
+        row.inspection_complete = true;
+        let other_fingerprint = quarantine_content_sha256(b"different email");
+        assert!(validate_release_scan(&row, &other_fingerprint).is_err());
+        assert!(matches!(
+            validate_release_scan(&row, &fingerprint),
+            Ok(ReleaseScanOutcome::Clear(_))
+        ));
+    }
+
+    #[test]
+    fn outbound_release_holds_incomplete_dlp_even_in_alert_mode() {
+        let config = DlpConfig {
+            action: DlpAction::AllowAndAlert,
+            ..DlpConfig::default()
+        };
+        assert!(matches!(
+            decide_release_dlp(&DlpInspection::default(), &config),
+            ReleaseDlpDecision::Hold(_)
+        ));
+        let complete = DlpInspection {
+            complete: true,
+            ..DlpInspection::default()
+        };
+        assert_eq!(
+            decide_release_dlp(&complete, &config),
+            ReleaseDlpDecision::Allow
+        );
+    }
+
+    #[test]
     fn release_scan_decision_blocks_high_and_critical_verdicts() {
         // PoC: before the gate the release path relayed the stored raw_eml
         // with no verdict at all; now a High/Critical rescan verdict must
@@ -886,7 +1224,9 @@ mod tests {
                     assert!(reason.contains(&level.to_string()));
                     assert!(reason.contains(&verdict_id.to_string()));
                 }
-                ReleaseScanOutcome::Clear(_) => panic!("{level} verdict must block release"),
+                ReleaseScanOutcome::Clear(_) | ReleaseScanOutcome::Incomplete => {
+                    panic!("{level} verdict must block release")
+                }
             }
         }
     }
@@ -901,7 +1241,9 @@ mod tests {
                 ReleaseScanOutcome::Clear(recorded) => {
                     assert_eq!(recorded, verdict_id.to_string());
                 }
-                ReleaseScanOutcome::Blocked(_) => panic!("{level} verdict must not block release"),
+                ReleaseScanOutcome::Blocked(_) | ReleaseScanOutcome::Incomplete => {
+                    panic!("{level} verdict must not block release")
+                }
             }
         }
     }

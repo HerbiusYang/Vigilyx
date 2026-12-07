@@ -7,6 +7,7 @@
 //!   suspicion score (BPA b=0.08) — NOT `not_applicable` / safe (CWE-636 fix).
 //! - Attachments >10MB without `content_base64` are omitted from the EML stream.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -55,16 +56,28 @@ impl SecurityModule for AvEmlScanModule {
     async fn analyze(&self, ctx: &SecurityContext) -> Result<ModuleResult, EngineError> {
         let start = Instant::now();
 
-        // Reconstruct EML with a hard cap before sending it to ClamAV.
-        let estimated_size = ctx.session.estimated_reconstructed_eml_size();
-        let Some(eml_bytes) = ctx.session.reconstruct_eml_limited(MAX_EML_SCAN_BYTES) else {
+        // Delivery and release checks use the exact MIME. Historical passive
+        // sessions may only have parsed fields available for reconstruction.
+        let raw_eml = ctx.raw_eml();
+        let estimated_size = raw_eml.map_or_else(
+            || ctx.session.estimated_reconstructed_eml_size(),
+            <[u8]>::len,
+        );
+        let eml_bytes = match raw_eml {
+            Some(raw) => (raw.len() <= MAX_EML_SCAN_BYTES).then_some(Cow::Borrowed(raw)),
+            None => ctx
+                .session
+                .reconstruct_eml_limited(MAX_EML_SCAN_BYTES)
+                .map(Cow::Owned),
+        };
+        let Some(eml_bytes) = eml_bytes else {
             let duration_ms = start.elapsed().as_millis() as u64;
             warn!(
                 module = "av_eml_scan",
                 session_id = %ctx.session.id,
                 estimated_size,
                 max_size = MAX_EML_SCAN_BYTES,
-                "EML virus scan skipped because reconstructed message exceeds size limit"
+                "EML virus scan skipped because message exceeds size limit"
             );
             return Ok(ModuleResult {
                 module_id: self.meta.id.clone(),
@@ -74,12 +87,12 @@ impl SecurityModule for AvEmlScanModule {
                 confidence: 0.10,
                 categories: vec!["scan_skipped_size_limit".to_string()],
                 summary: format!(
-                    "Antivirus EML scan skipped because reconstructed message exceeds {} bytes",
+                    "Antivirus EML scan skipped because message exceeds {} bytes",
                     MAX_EML_SCAN_BYTES
                 ),
                 evidence: vec![Evidence {
                     description: format!(
-                        "Reconstructed EML estimated at {} bytes, above scan limit {} bytes",
+                        "EML size estimated at {} bytes, above scan limit {} bytes",
                         estimated_size, MAX_EML_SCAN_BYTES
                     ),
                     location: Some("eml:full".to_string()),
@@ -242,6 +255,8 @@ mod tests {
             is_encrypted: false,
             truncated: false,
             dropped_attachments: 0,
+            smime_parts: Default::default(),
+            decoded_body_truncated: false,
             links_truncated: false,
             link_index: std::collections::HashSet::new(),
             smtp_dialog: vec![],

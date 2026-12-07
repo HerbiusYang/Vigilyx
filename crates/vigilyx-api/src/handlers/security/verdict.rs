@@ -11,8 +11,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 use vigilyx_core::security::DeliveryRiskDetailItem;
 use vigilyx_core::security::SecurityStats;
-use vigilyx_db::DeliveryRiskDetailKind;
 use vigilyx_db::cache::{CacheDataset, CacheEnvelope, CacheKey};
+use vigilyx_db::{DeliveryRiskDetailKind, DeliveryStatsWindow};
 use vigilyx_db::{VigilDb, cache::ReadCacheClient};
 
 use super::super::ApiResponse;
@@ -218,6 +218,16 @@ pub struct VerdictListParams {
     pub threat_level: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SemanticModelParams {
+    #[serde(default = "default_semantic_model_limit")]
+    pub limit: u32,
+}
+
+fn default_semantic_model_limit() -> u32 {
+    30
+}
+
 fn default_verdict_limit() -> u32 {
     30
 }
@@ -227,10 +237,16 @@ pub struct DeliveryRiskDetailParams {
     pub kind: String,
     pub snapshot_at: String,
     pub server_ip: Option<String>,
+    pub window: Option<String>,
     #[serde(default = "default_delivery_detail_limit")]
     pub limit: u32,
     #[serde(default)]
     pub offset: u32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SecurityStatsParams {
+    pub window: Option<String>,
 }
 
 fn default_delivery_detail_limit() -> u32 {
@@ -288,16 +304,21 @@ pub async fn list_delivery_risk_details(
         }
     }
 
+    let Some(window) = DeliveryStatsWindow::parse(params.window.as_deref()) else {
+        return ApiResponse::<serde_json::Value>::bad_request("Invalid delivery detail window")
+            .into_response();
+    };
     params.limit = params.limit.clamp(1, 100);
     let snapshot_at = snapshot_at.to_rfc3339();
     match state
         .engine_db
-        .list_delivery_risk_details(
+        .list_delivery_risk_details_with_window(
             kind,
             params.server_ip.as_deref(),
             &snapshot_at,
             params.limit,
             params.offset,
+            window,
         )
         .await
     {
@@ -312,7 +333,7 @@ pub async fn list_delivery_risk_details(
                 "limit": params.limit,
                 "offset": params.offset,
                 "snapshot_at": snapshot_at,
-                "scope": "all_history",
+                "scope": window.as_str(),
                 "kind": kind.as_str(),
                 "server_ip": params.server_ip,
             }))
@@ -347,10 +368,49 @@ pub async fn list_recent_verdicts(
     }
 }
 
+/// Return automatic semantic intent-model status and recent model outcomes.
+/// The endpoint exposes bounded detection metadata only, never message body
+/// content or model input text.
+pub async fn get_semantic_model(
+    State(state): State<Arc<AppState>>,
+    Query(mut params): Query<SemanticModelParams>,
+) -> axum::response::Response {
+    params.limit = params.limit.clamp(1, 100);
+    match state
+        .engine_db
+        .get_semantic_model_overview(params.limit)
+        .await
+    {
+        Ok(overview) => ApiResponse::ok(overview).into_response(),
+        Err(error) => ApiResponse::<serde_json::Value>::internal_err(
+            &error,
+            "Semantic model telemetry query failed",
+        )
+        .into_response(),
+    }
+}
+
 // Statistics monitor
 
 /// GetSecurityStatistics
-pub async fn get_security_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_security_stats(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SecurityStatsParams>,
+) -> impl IntoResponse {
+    let Some(window) = DeliveryStatsWindow::parse(params.window.as_deref()) else {
+        return ApiResponse::<serde_json::Value>::bad_request("Invalid delivery stats window")
+            .into_response();
+    };
+    if window != DeliveryStatsWindow::AllHistory {
+        return match state.engine_db.get_security_stats_for_window(window).await {
+            Ok(stats) => security_stats_response(stats, "db-window"),
+            Err(error) => {
+                ApiResponse::<serde_json::Value>::server_error(&error, "Operation failed")
+                    .into_response()
+            }
+        };
+    }
+
     let dataset = CacheDataset::SecurityOverview24h;
     let cache_key = CacheKey::security_overview();
     let mut lease_token = None;

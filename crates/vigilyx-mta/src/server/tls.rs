@@ -1,8 +1,5 @@
-//! TLS acceptor
-
-//! tokio-rustls (OpenSSL) TLS:
-//! - 25/587: STARTTLS
-//! - 465: TLS
+//! TLS for the SMTP proxy. Both the STARTTLS upgrade and the implicit TLS
+//! listener use the same rustls configuration and server certificate.
 
 use std::fs::File;
 use std::io::BufReader;

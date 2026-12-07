@@ -406,13 +406,6 @@ fn module_metadata(id: &str) -> ModuleMetadataResponse {
                 false,
                 &[],
             ),
-            "toad_detect" => (
-                "Telephone-oriented attack detection",
-                "content",
-                "Callback phishing and telephone lure analysis",
-                false,
-                &[],
-            ),
             "semantic_scan" => (
                 "Semantic scan",
                 "semantic",
@@ -424,6 +417,13 @@ fn module_metadata(id: &str) -> ModuleMetadataResponse {
                 "Domain verification",
                 "package",
                 "SPF, DKIM, DMARC, and sender-domain validation",
+                false,
+                &[],
+            ),
+            "domain_impersonation" => (
+                "Domain impersonation",
+                "package",
+                "Generic sender-domain lookalike analysis",
                 false,
                 &[],
             ),

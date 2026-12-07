@@ -52,7 +52,7 @@ pub use infra::typed_config::VersionedConfig;
 #[cfg(feature = "postgres")]
 pub use security::data_security::{EmailReviewFilters, HttpSessionFilters};
 #[cfg(feature = "postgres")]
-pub use security::delivery::DeliveryRiskDetailKind;
+pub use security::delivery::{DeliveryRiskDetailKind, DeliveryStatsWindow};
 #[cfg(feature = "postgres")]
 pub use security::disposition::DispositionRuleRow;
 #[cfg(feature = "postgres")]

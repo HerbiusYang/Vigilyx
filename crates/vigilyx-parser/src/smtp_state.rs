@@ -28,13 +28,78 @@
 use bytes::Bytes;
 use memchr::memmem;
 use smallvec::SmallVec;
+use std::collections::VecDeque;
 use tracing::{debug, info, trace, warn};
 use vigilyx_core::SmtpState;
 
-/// Full-audit mode: no practical email body size limit.
-/// Hard upper bound for the SMTP DATA buffer (prevents OOM).
-/// Aligned with MTA max_message_size (25MB), plus 1MB of headroom for SMTP line terminator overhead.
-const MAX_DATA_BUFFER_SIZE: usize = 26 * 1024 * 1024; // 26 MB
+/// Maximum retained bytes per SMTP message. DATA framing continues beyond
+/// this limit so that later transactions on the same connection can recover.
+const MAX_DATA_BUFFER_SIZE: usize = 26 * 1024 * 1024;
+
+const DATA_TERMINATOR: &[u8] = b"\r\n.\r\n";
+
+fn data_end(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    if bytes.starts_with(b".\r\n") {
+        return Some((0, 3));
+    }
+    memmem::find(&bytes[from..], DATA_TERMINATOR)
+        .map(|offset| (from + offset, DATA_TERMINATOR.len()))
+}
+
+/// Keep framing an oversized DATA using only the last four discarded wire
+/// bytes. The retained MIME prefix never grows past the message budget.
+struct DataOverflow {
+    wire_len: usize,
+    suffix: [u8; 4],
+}
+
+impl DataOverflow {
+    fn new(prefix: &[u8]) -> Self {
+        Self {
+            wire_len: prefix.len(),
+            suffix: prefix[prefix.len() - 4..].try_into().unwrap(),
+        }
+    }
+
+    /// Return the uncapped body length and the input bytes through the delimiter.
+    fn advance(&mut self, bytes: &[u8]) -> Option<(usize, usize)> {
+        let head = bytes.len().min(4);
+        let mut bridge = [0; 8];
+        bridge[..4].copy_from_slice(&self.suffix);
+        bridge[4..4 + head].copy_from_slice(&bytes[..head]);
+        let end = memmem::find(&bridge[..4 + head], DATA_TERMINATOR)
+            .map(|pos| pos + DATA_TERMINATOR.len() - 4)
+            .or_else(|| {
+                memmem::find(bytes, DATA_TERMINATOR).map(|pos| pos + DATA_TERMINATOR.len())
+            });
+        if let Some(end) = end {
+            return Some((self.wire_len + end - DATA_TERMINATOR.len(), end));
+        }
+        self.wire_len = self.wire_len.saturating_add(bytes.len());
+        if bytes.len() >= 4 {
+            self.suffix.copy_from_slice(&bytes[bytes.len() - 4..]);
+        } else {
+            self.suffix.copy_from_slice(&bridge[head..head + 4]);
+        }
+        None
+    }
+}
+
+/// Only needed when more than the retention budget arrived before the 354.
+/// Keep later commands separate from the first message's retained bytes.
+struct DeferredDataEnd {
+    empty: bool,
+    following: Vec<u8>,
+    following_truncated: bool,
+}
+
+impl DeferredDataEnd {
+    fn append(&mut self, data: &[u8]) {
+        let count = data.len().min(MAX_DATA_BUFFER_SIZE - self.following.len());
+        self.following.extend_from_slice(&data[..count]);
+        self.following_truncated |= count < data.len();
+    }
+}
 
 /// SMTP AUTH Authentication Segment
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,10 +212,15 @@ pub struct SmtpStateMachine {
     overflow_warned: bool,
     /// emaildatabufferDistrict
     data_buffer: Vec<u8>,
+    /// Earliest offset where the next append could complete a DATA terminator.
+    data_scan_start: usize,
+    data_overflow: Option<DataOverflow>,
+    deferred_data_end: Option<DeferredDataEnd>,
     /// emaildatawhether Receive
     in_data_mode: bool,
-    /// alreadycompleteofemaildataList (1ConnectionpossiblySend email)
-    completed_emails: Vec<CompletedSmtpMessage>,
+    /// One group per DataEnd, including an empty group for empty DATA.
+    /// Commands and completed payloads can span several transactions per read.
+    completed_transactions: VecDeque<SmallVec<[CompletedSmtpMessage; 1]>>,
     /// Whether bytes from the message currently being reconstructed were
     /// discarded because the bounded DATA buffer was full.
     current_message_truncated: bool,
@@ -217,9 +287,12 @@ impl SmtpStateMachine {
             rcpt_to: Vec::new(),
             dropped_rcpt_to: 0,
             overflow_warned: false,
-            data_buffer: Vec::with_capacity(64 * 1024), // 64KB Capacity
+            data_buffer: Vec::new(),
+            data_scan_start: 0,
+            data_overflow: None,
+            deferred_data_end: None,
             in_data_mode: false,
-            completed_emails: Vec::new(),
+            completed_transactions: VecDeque::new(),
             current_message_truncated: false,
             cmd_line_buf: Vec::new(),
             resp_line_buf: Vec::new(),
@@ -287,9 +360,11 @@ impl SmtpStateMachine {
         self.in_data_mode || self.in_bdat_mode
     }
 
-    /// FIX #4: Release data_buffer memory after email extraction (avoid redundant copy)
+    /// Evict captured payload, including bytes held while waiting for 354.
     pub fn clear_data_buffer(&mut self) {
-        self.data_buffer = Vec::new(); // Deallocate, not just clear
+        self.current_message_truncated |= self.buffered_email_bytes() != 0;
+        self.pipelined_data = None;
+        drop(self.take_message_buffer());
     }
 
     /// whetherUse STARTTLS (Stream alreadyEncrypt)
@@ -304,7 +379,12 @@ impl SmtpStateMachine {
 
     /// Best-effort buffered email bytes not yet turned into a completed MIME message.
     pub fn buffered_email_bytes(&self) -> usize {
-        self.data_buffer.len() + self.pipelined_data.as_ref().map_or(0, Vec::len)
+        self.data_buffer.len()
+            + self.pipelined_data.as_ref().map_or(0, Vec::len)
+            + self
+                .deferred_data_end
+                .as_ref()
+                .map_or(0, |end| end.following.len())
     }
 
     /// Number of protocol anomalies observed (e.g. forged/duplicate 354).
@@ -324,8 +404,18 @@ impl SmtpStateMachine {
         self.midstream_capture = midstream;
     }
 
-    fn data_terminator(buffer: &[u8]) -> Option<(usize, usize)> {
-        memmem::find(buffer, b"\r\n.\r\n").map(|pos| (pos, 5usize))
+    fn reset_message_buffer(&mut self) {
+        self.data_buffer.clear();
+        self.data_scan_start = 0;
+        self.data_overflow = None;
+        self.deferred_data_end = None;
+    }
+
+    fn take_message_buffer(&mut self) -> Vec<u8> {
+        self.data_scan_start = 0;
+        self.data_overflow = None;
+        self.deferred_data_end = None;
+        std::mem::take(&mut self.data_buffer)
     }
 
     /// Find a suspicious bare-LF dot line in `buffer[from..]`: `\n.` where the
@@ -374,28 +464,58 @@ impl SmtpStateMachine {
     }
 
     fn append_pipelined_bytes(&mut self, data: &[u8]) {
+        if let Some(end) = &mut self.deferred_data_end {
+            end.append(data);
+            return;
+        }
         let buffer = self.pipelined_data.get_or_insert_with(Vec::new);
-        let remaining = MAX_DATA_BUFFER_SIZE.saturating_sub(buffer.len());
-        let retained = remaining.min(data.len());
-        if retained < data.len() {
-            let first_truncation = !self.current_message_truncated;
-            self.current_message_truncated = true;
-            if first_truncation {
-                warn!(
-                    limit_bytes = MAX_DATA_BUFFER_SIZE,
-                    dropped_bytes = data.len() - retained,
-                    "SMTP pipelined message exceeded capture budget; verdict must remain inspection-incomplete"
-                );
-            }
+        let retained = data.len().min(MAX_DATA_BUFFER_SIZE - buffer.len());
+        buffer.extend_from_slice(&data[..retained]);
+        let extra = &data[retained..];
+        if extra.is_empty() {
+            return;
         }
-        if retained > 0 {
-            buffer.extend_from_slice(&data[..retained]);
-        }
+        // A complete, smaller message and its pipelined successors may
+        // already be inside the prefix on the very first oversized read.
+        let (body_len, empty, following, consumed) = if self.data_overflow.is_none()
+            && let Some((pos, len)) = data_end(buffer, 0)
+        {
+            (pos, len == 3, buffer.split_off(pos + len), 0)
+        } else {
+            let overflow = self
+                .data_overflow
+                .get_or_insert_with(|| DataOverflow::new(buffer));
+            let Some((body_len, consumed)) = overflow.advance(extra) else {
+                return;
+            };
+            (body_len, false, Vec::new(), consumed)
+        };
+        self.current_message_truncated |= body_len > buffer.len();
+        buffer.truncate(body_len);
+        let mut end = DeferredDataEnd {
+            empty,
+            following,
+            following_truncated: false,
+        };
+        end.append(&extra[consumed..]);
+        self.deferred_data_end = Some(end);
+        self.data_overflow = None;
     }
 
     fn prepend_pipelined_bytes(&mut self, data: &[u8]) {
         let existing = self.pipelined_data.take().unwrap_or_default();
         let total_len = data.len().saturating_add(existing.len());
+        if total_len > MAX_DATA_BUFFER_SIZE
+            && self.data_overflow.is_none()
+            && self.deferred_data_end.is_none()
+        {
+            self.append_pipelined_bytes(data);
+            self.append_pipelined_bytes(&existing);
+            return;
+        }
+        if let Some(overflow) = &mut self.data_overflow {
+            overflow.wire_len = overflow.wire_len.saturating_add(data.len());
+        }
         if total_len > MAX_DATA_BUFFER_SIZE {
             self.current_message_truncated = true;
             warn!(
@@ -415,14 +535,17 @@ impl SmtpStateMachine {
         self.pipelined_data = Some(merged);
     }
 
-    fn complete_message(&mut self, data: Bytes) {
-        let is_complete = !std::mem::take(&mut self.current_message_truncated);
-        self.completed_emails
-            .push(CompletedSmtpMessage { data, is_complete });
-    }
-
-    fn prepend_bounded_message_bytes(&mut self, data: &[u8]) {
+    fn prepend_bounded_message_bytes(&mut self, data: &[u8]) -> SmallVec<[SmtpCommand; 4]> {
         let total_len = data.len().saturating_add(self.data_buffer.len());
+        if total_len > MAX_DATA_BUFFER_SIZE && self.data_overflow.is_none() {
+            let existing = self.take_message_buffer();
+            let mut commands = self.process_data_bytes(data);
+            commands.extend(self.process_client_data(&existing));
+            return commands;
+        }
+        if let Some(overflow) = &mut self.data_overflow {
+            overflow.wire_len = overflow.wire_len.saturating_add(data.len());
+        }
         if total_len > MAX_DATA_BUFFER_SIZE {
             self.current_message_truncated = true;
             warn!(
@@ -439,13 +562,12 @@ impl SmtpStateMachine {
         let mut new_buffer = Vec::with_capacity(retained_prefix + retained_existing);
         new_buffer.extend_from_slice(&data[..retained_prefix]);
         new_buffer.extend_from_slice(&self.data_buffer[..retained_existing]);
+        self.data_scan_start = 0;
         self.data_buffer = new_buffer;
+        self.flush_completed_data_buffer()
     }
 
     fn begin_bdat_chunk(&mut self, size: usize, is_last: bool) {
-        if self.data_buffer.is_empty() {
-            self.current_message_truncated = false;
-        }
         self.in_bdat_mode = true;
         self.bdat_remaining = size;
         self.bdat_is_last = is_last;
@@ -476,14 +598,19 @@ impl SmtpStateMachine {
             self.bdat_chunk_start = 0;
 
             if is_last {
-                let raw = std::mem::take(&mut self.data_buffer);
+                let raw = self.take_message_buffer();
                 info!(
                     "📧📧📧 SMTP BDAT: emaildataReceivecomplete! largesmall: {} Byte, mail_from={:?}, rcpt_to={:?}",
                     raw.len(),
                     self.mail_from,
                     self.rcpt_to
                 );
-                self.complete_message(Bytes::from(raw));
+                let message = CompletedSmtpMessage {
+                    data: Bytes::from(raw),
+                    is_complete: !std::mem::take(&mut self.current_message_truncated),
+                };
+                self.completed_transactions
+                    .push_back(smallvec::smallvec![message]);
                 self.state = SmtpState::DataDone;
                 self.message_result_pending = true;
                 commands.push(SmtpCommand::DataEnd);
@@ -507,8 +634,11 @@ impl SmtpStateMachine {
                 // This prevents a later RCPT/envelope response from being
                 // mislabeled as the prior message's final DATA result.
                 self.message_result_pending = false;
-                self.mail_from = Some(email.clone());
+                self.mail_from = (!email.is_empty()).then(|| email.clone());
                 self.rcpt_to.clear();
+                self.reset_message_buffer();
+                self.pipelined_data = None;
+                self.current_message_truncated = false;
                 self.state = SmtpState::MailFrom;
             }
             SmtpCommand::RcptTo(email) => {
@@ -519,6 +649,15 @@ impl SmtpStateMachine {
                 self.message_result_pending = false;
                 self.mail_from = None;
                 self.rcpt_to.clear();
+                self.auth_phase = AuthPhase::None;
+                self.pipelined_data = None;
+                self.data_cmd_pending = false;
+                self.in_bdat_mode = false;
+                self.bdat_remaining = 0;
+                self.bdat_is_last = false;
+                self.bdat_chunk_start = 0;
+                self.reset_message_buffer();
+                self.current_message_truncated = false;
                 self.state = SmtpState::Greeted;
             }
             SmtpCommand::Quit => {
@@ -529,25 +668,33 @@ impl SmtpStateMachine {
     }
 
     fn flush_completed_data_buffer(&mut self) -> SmallVec<[SmtpCommand; 4]> {
-        let mut commands = SmallVec::new();
-
         // Empty DATA: the client sent the dot terminator immediately after 354,
         // so the buffer starts with ".\r\n" and no preceding CRLF exists for the
         // regular terminator search. Treat a leading bare dot-line as the
         // terminator of an empty message, otherwise the connection would be
         // stuck in DATA mode forever.
-        let terminator = Self::data_terminator(&self.data_buffer).or_else(|| {
-            self.data_buffer
-                .starts_with(b".\r\n")
-                .then_some((0usize, 3usize))
-        });
+        let start = self.data_scan_start;
+        let terminator = data_end(&self.data_buffer, start);
         let Some((pos, term_len)) = terminator else {
-            return commands;
+            // A terminator split across packets can start in the last four bytes.
+            let overlap = DATA_TERMINATOR.len() - 1;
+            self.data_scan_start = self.data_buffer.len().saturating_sub(overlap);
+            return SmallVec::new();
         };
-        let is_empty_message = pos == 0 && term_len == 3;
+        let remaining = self.data_buffer.split_off(pos + term_len);
+        self.data_buffer.truncate(pos);
+        let mut commands = self.finish_data_body(term_len == 3);
+        if !remaining.is_empty() {
+            commands.extend(self.parse_commands(&remaining));
+        }
+        commands
+    }
 
-        let raw = &self.data_buffer[..pos];
+    fn finish_data_body(&mut self, is_empty_message: bool) -> SmallVec<[SmtpCommand; 4]> {
+        let raw = &self.data_buffer[..];
 
+        let mut transaction = SmallVec::new();
+        let is_complete = !std::mem::take(&mut self.current_message_truncated);
         if is_empty_message {
             debug!("📧 SMTP: 空 DATA 消息（354 后直接终结符），正常完结不产生邮件");
         } else {
@@ -571,49 +718,57 @@ impl SmtpStateMachine {
                 );
             }
 
-            let messages: SmallVec<[Bytes; 2]> = segments
-                .iter()
-                // Adjacent variants can yield empty segments; skip them, but keep
-                // the single-segment path byte-identical to the pre-split behavior.
-                .filter(|&&(start, end)| end > start || segments.len() == 1)
-                .map(|&(start, end)| Bytes::from(Self::dot_unstuff(&raw[start..end])))
-                .collect();
-
-            for email_data in messages {
+            for &(start, end) in &segments {
+                if start == end && segments.len() > 1 {
+                    continue;
+                }
+                let email_data = Bytes::from(Self::dot_unstuff(&raw[start..end]));
                 info!(
                     "📧📧📧 SMTP: emaildataReceivecomplete! largesmall: {} Byte, mail_from={:?}, rcpt_to={:?}",
                     email_data.len(),
                     self.mail_from,
                     self.rcpt_to
                 );
-                self.complete_message(email_data);
+                transaction.push(CompletedSmtpMessage {
+                    data: email_data,
+                    is_complete,
+                });
             }
         }
 
-        let after_terminator = pos + term_len;
-        let remaining = if after_terminator < self.data_buffer.len() {
-            self.data_buffer[after_terminator..].to_vec()
-        } else {
-            Vec::new()
-        };
-        self.data_buffer.clear();
+        self.completed_transactions.push_back(transaction);
+        // Release this transaction's allocation before parsing the tail. A
+        // later BDAT may already be partially buffered when DataEnd is read.
+        drop(self.take_message_buffer());
         self.in_data_mode = false;
         self.state = SmtpState::DataDone;
         self.message_result_pending = true;
-        commands.push(SmtpCommand::DataEnd);
+        smallvec::smallvec![SmtpCommand::DataEnd]
+    }
 
-        if !remaining.is_empty() {
-            debug!(
-                "📧 SMTP: 终止Mark后有 {} Byteremainingdata (Pipeline), 继续ParseCommand",
-                remaining.len()
-            );
-            let pipelined = self.parse_commands(&remaining);
-            for cmd in pipelined {
-                self.update_state_for_parsed_command(&cmd);
-                commands.push(cmd);
-            }
+    fn process_data_bytes(&mut self, data: &[u8]) -> SmallVec<[SmtpCommand; 4]> {
+        let retained = data
+            .len()
+            .min(MAX_DATA_BUFFER_SIZE - self.data_buffer.len());
+        self.data_buffer.extend_from_slice(&data[..retained]);
+        let mut commands = self.flush_completed_data_buffer();
+        let extra = &data[retained..];
+        if extra.is_empty() {
+            return commands;
         }
-
+        if !commands.is_empty() {
+            commands.extend(self.process_client_data(extra));
+            return commands;
+        }
+        let overflow = self
+            .data_overflow
+            .get_or_insert_with(|| DataOverflow::new(&self.data_buffer));
+        if let Some((body_len, consumed)) = overflow.advance(extra) {
+            self.current_message_truncated |= body_len > self.data_buffer.len();
+            self.data_buffer.truncate(body_len);
+            commands.extend(self.finish_data_body(false));
+            commands.extend(self.parse_commands(&extra[consumed..]));
+        }
         commands
     }
 
@@ -638,12 +793,12 @@ impl SmtpStateMachine {
             new_buffer.extend_from_slice(&self.data_buffer[..insert_at]);
             new_buffer.extend_from_slice(&data[..retained_payload_len]);
             new_buffer.extend_from_slice(&self.data_buffer[insert_at..]);
+            self.data_scan_start = 0;
             self.data_buffer = new_buffer;
             self.bdat_remaining -= payload_len;
             commands.extend(self.process_bdat_payload(&data[payload_len..]));
         } else if self.in_data_mode {
-            self.prepend_bounded_message_bytes(data);
-            commands.extend(self.flush_completed_data_buffer());
+            commands.extend(self.prepend_bounded_message_bytes(data));
         } else if self.data_cmd_pending {
             self.prepend_pipelined_bytes(data);
         }
@@ -682,18 +837,18 @@ impl SmtpStateMachine {
     /// normal DATA-end path fires. This recovers sessions where the message bytes are
     /// already present in memory, but the parser never observed a clean terminator or 354.
     pub fn take_pending_email_for_close(&mut self) -> Option<(Bytes, bool, bool)> {
+        let dot_framed = self.in_data_mode || self.data_cmd_pending;
+        let deferred = self.deferred_data_end.take();
         let pending = if !self.data_buffer.is_empty() {
-            std::mem::take(&mut self.data_buffer)
+            self.take_message_buffer()
         } else {
             self.pipelined_data.take()?
         };
 
-        let terminator = memmem::find(&pending, b"\r\n.\r\n").map(|pos| (pos, 5usize));
-
-        let raw = match terminator {
-            Some((pos, _)) => &pending[..pos],
-            None => pending.as_slice(),
-        };
+        // BDAT is octet-counted even between non-LAST chunks. A dot line
+        // and doubled leading dots in its payload are ordinary MIME bytes.
+        let terminator = dot_framed.then(|| data_end(&pending, 0)).flatten();
+        let terminated = deferred.is_some() || terminator.is_some();
 
         self.in_data_mode = false;
         self.in_bdat_mode = false;
@@ -704,19 +859,17 @@ impl SmtpStateMachine {
         self.state = SmtpState::DataDone;
         self.message_result_pending = true;
         self.pipelined_data = None;
+        self.data_overflow = None;
 
+        let complete = !std::mem::take(&mut self.current_message_truncated) && terminated;
+        if !dot_framed {
+            return (!pending.is_empty()).then(|| (Bytes::from(pending), false, false));
+        }
+        let raw = &pending[..terminator.map_or(pending.len(), |(pos, _)| pos)];
         if raw.is_empty() {
-            self.current_message_truncated = false;
             return None;
         }
-
-        let is_complete =
-            terminator.is_some() && !std::mem::take(&mut self.current_message_truncated);
-        Some((
-            Bytes::from(Self::dot_unstuff(raw)),
-            terminator.is_some(),
-            is_complete,
-        ))
+        Some((Bytes::from(Self::dot_unstuff(raw)), terminated, complete))
     }
 
     /// Processclientdata (Command emailContent)
@@ -739,16 +892,7 @@ impl SmtpStateMachine {
         if self.in_bdat_mode {
             commands.extend(self.process_bdat_payload(data));
         } else if self.in_data_mode {
-            // data mode: collect email content
-            self.append_message_bytes(data);
-
-            trace!(
-                "📧 SMTP DATA mode: 收集data {} Byte, bufferDistrict总计: {} Byte",
-                data.len(),
-                self.data_buffer.len()
-            );
-
-            commands.extend(self.flush_completed_data_buffer());
+            commands.extend(self.process_data_bytes(data));
         } else if self.data_cmd_pending {
             // DATA sent but 354 not yet received - buffer all client data as email body.
             // This handles the case where DATA and email body arrive in separate TCP packets.
@@ -977,8 +1121,6 @@ impl SmtpStateMachine {
                     self.state = SmtpState::Data;
                     self.in_data_mode = true;
                     self.data_cmd_pending = false;
-                    self.data_buffer.clear();
-
                     // Pipelinecache: DATA Command, 354 firstalready ofemaildata
                     if let Some(pipelined) = self.pipelined_data.take() {
                         info!(
@@ -987,12 +1129,24 @@ impl SmtpStateMachine {
                             self.mail_from,
                             self.rcpt_to
                         );
-                        self.append_message_bytes(&pipelined);
-                        let completed_cmds = self.flush_completed_data_buffer();
+                        self.data_buffer = pipelined;
+                        self.data_scan_start = 0;
+                        let completed_cmds = if let Some(end) = self.deferred_data_end.take() {
+                            let mut commands = self.finish_data_body(end.empty);
+                            commands.extend(self.parse_commands(&end.following));
+                            if end.following_truncated {
+                                self.anomaly_count = self.anomaly_count.saturating_add(1);
+                                self.current_message_truncated = true;
+                            }
+                            commands
+                        } else {
+                            self.flush_completed_data_buffer()
+                        };
                         if !completed_cmds.is_empty() {
                             self.pending_commands.extend(completed_cmds);
                         }
                     } else {
+                        self.reset_message_buffer();
                         info!(
                             "📨📨📨 SMTP: 354 Response! entering DATA mode | mail_from={:?} rcpt_to={:?}",
                             self.mail_from, self.rcpt_to
@@ -1030,13 +1184,14 @@ impl SmtpStateMachine {
                     if self.data_cmd_pending {
                         self.data_cmd_pending = false;
                         self.pipelined_data = None;
+                        self.reset_message_buffer();
                     }
                     if self.in_bdat_mode {
                         self.in_bdat_mode = false;
                         self.bdat_remaining = 0;
                         self.bdat_is_last = false;
                         self.bdat_chunk_start = 0;
-                        self.data_buffer.clear();
+                        self.reset_message_buffer();
                     }
                     if self.auth_phase != AuthPhase::None {
                         self.auth_phase = AuthPhase::None;
@@ -1114,7 +1269,6 @@ impl SmtpStateMachine {
                 if !matches!(cmd, SmtpCommand::Other(_)) {
                     self.dialog_lines_observed = self.dialog_lines_observed.saturating_add(1);
                 }
-                // UpdateInternalStatus
                 match &cmd {
                     SmtpCommand::Auth(arg) => {
                         self.handle_auth_command(arg);
@@ -1124,19 +1278,6 @@ impl SmtpStateMachine {
                             commands.push(cred_cmd);
                             continue;
                         }
-                    }
-                    SmtpCommand::MailFrom(email) => {
-                        self.message_result_pending = false;
-                        self.mail_from = Some(email.clone());
-                        self.rcpt_to.clear();
-                        self.data_buffer.clear();
-                        self.pipelined_data = None;
-                        self.current_message_truncated = false;
-                        self.state = SmtpState::MailFrom;
-                    }
-                    SmtpCommand::RcptTo(email) => {
-                        self.retain_recipient(email);
-                        self.state = SmtpState::RcptTo;
                     }
                     SmtpCommand::Data => {
                         // SMTP Pipeline: DATA ofdata emailContent, Command
@@ -1153,25 +1294,7 @@ impl SmtpStateMachine {
                         bdat_cmd_seen = true;
                         break;
                     }
-                    SmtpCommand::Reset => {
-                        self.message_result_pending = false;
-                        self.mail_from = None;
-                        self.rcpt_to.clear();
-                        self.state = SmtpState::Greeted;
-                        self.auth_phase = AuthPhase::None;
-                        self.pipelined_data = None;
-                        self.data_cmd_pending = false;
-                        self.in_bdat_mode = false;
-                        self.bdat_remaining = 0;
-                        self.bdat_is_last = false;
-                        self.bdat_chunk_start = 0;
-                        self.data_buffer.clear();
-                        self.current_message_truncated = false;
-                    }
-                    SmtpCommand::Quit => {
-                        self.state = SmtpState::Quit;
-                    }
-                    _ => {}
+                    _ => self.update_state_for_parsed_command(&cmd),
                 }
                 commands.push(cmd);
             }
@@ -1401,6 +1524,13 @@ impl SmtpStateMachine {
             prefix.make_ascii_uppercase();
             if &prefix == b"MAIL FROM:" {
                 let rest = &line[10..];
+                // A null reverse-path starts a transaction too. Keep the
+                // sender absent for callers that recover it from MIME.
+                if let Some(params) = rest.trim_ascii_start().strip_prefix(b"<>")
+                    && (params.is_empty() || params[0].is_ascii_whitespace())
+                {
+                    return Some(SmtpCommand::MailFrom(String::new()));
+                }
                 if let Some(email) = Self::extract_email(rest) {
                     return Some(SmtpCommand::MailFrom(email));
                 }
@@ -1521,8 +1651,7 @@ impl SmtpStateMachine {
         let end = memchr::memchr(b'>', &data[start + 1..])?;
         let email_bytes = &data[start + 1..start + 1 + end];
 
-        // MAIL FROM:<> (null sender / bounce) -> Return None
-        // session.mail_from Keep None, From emailHeader
+        // MAIL handles its null reverse-path separately. An empty RCPT is not an address.
         if email_bytes.is_empty() {
             return None;
         }
@@ -1590,7 +1719,13 @@ impl SmtpStateMachine {
     /// state. Production consumers should use this method instead of dropping
     /// the truncation signal.
     pub fn take_completed_messages(&mut self) -> Vec<CompletedSmtpMessage> {
-        std::mem::take(&mut self.completed_emails)
+        self.completed_transactions.drain(..).flatten().collect()
+    }
+
+    /// Drain only the transaction for the next DataEnd event. A later event
+    /// from the same TCP segment belongs to its own envelope.
+    pub fn take_completed_transaction(&mut self) -> SmallVec<[CompletedSmtpMessage; 1]> {
+        self.completed_transactions.pop_front().unwrap_or_default()
     }
 
     /// GetWhenfirst Receiveofemaildata (Used forDebug)
@@ -1605,10 +1740,10 @@ impl SmtpStateMachine {
         self.state = SmtpState::Connected;
         self.mail_from = None;
         self.rcpt_to.clear();
-        self.data_buffer.clear();
+        self.reset_message_buffer();
         self.in_data_mode = false;
         self.data_cmd_pending = false;
-        self.completed_emails.clear();
+        self.completed_transactions.clear();
         self.current_message_truncated = false;
         self.is_starttls_active = false;
         self.starttls_pending = false;
@@ -2150,6 +2285,101 @@ mod tests {
     }
 
     #[test]
+    fn mirror_close_preserves_partial_bdat_octets_between_and_within_chunks() {
+        let body = b"Subject: report\r\n\r\n..one\r\n.\r\nstill in the same body\r\n";
+        for (declared, last) in [(body.len(), ""), (body.len() + 20, " LAST")] {
+            let mut sm = SmtpStateMachine::new();
+            sm.process_client_data(format!("BDAT {declared}{last}\r\n").as_bytes());
+            sm.process_client_data(body);
+            let (raw, terminated, complete) = sm.take_pending_email_for_close().unwrap();
+            assert_eq!(raw.as_ref(), body);
+            assert!(!terminated && !complete);
+        }
+    }
+
+    #[test]
+    fn mirror_empty_data_does_not_absorb_the_following_transaction() {
+        let mut sm = smtp_machine_in_data_mode();
+        let body = b"Subject: next\r\n\r\nline\r\n.\r\nremaining bytes";
+        let mut wire = format!(
+            ".\r\nMAIL FROM:<a@example.test>\r\nBDAT {} LAST\r\n",
+            body.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(body);
+        sm.process_client_data(&wire);
+        assert!(sm.take_completed_transaction().is_empty());
+        assert_eq!(sm.take_completed_transaction()[0].data.as_ref(), body);
+    }
+
+    #[test]
+    fn mirror_eviction_before_354_drops_unavailable_prefix_and_marks_recovery_partial() {
+        let mut sm = SmtpStateMachine::new();
+        sm.process_client_data(b"DATA\r\nSubject: previous bytes\r\n\r\n");
+        sm.clear_data_buffer();
+        assert_eq!(sm.buffered_email_bytes(), 0);
+        sm.process_server_response(b"354 send mail\r\n");
+        sm.process_client_data(b"remaining\r\n.\r\n");
+        let messages = sm.take_completed_messages();
+        assert_eq!(messages[0].data.as_ref(), b"remaining");
+        assert!(!messages[0].is_complete);
+    }
+
+    #[test]
+    fn mirror_data_with_only_the_terminator_over_budget_remains_complete() {
+        for before_354 in [false, true] {
+            let mut sm = SmtpStateMachine::new();
+            sm.process_client_data(b"DATA\r\n");
+            if !before_354 {
+                sm.process_server_response(b"354 ready\r\n");
+            }
+            sm.process_client_data(&vec![b'R'; MAX_DATA_BUFFER_SIZE - 2]);
+            for byte in DATA_TERMINATOR {
+                sm.process_client_data(std::slice::from_ref(byte));
+            }
+            if before_354 {
+                sm.process_server_response(b"354 ready\r\n");
+            }
+            let messages = sm.take_completed_messages();
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].is_complete);
+            assert_eq!(messages[0].data.len(), MAX_DATA_BUFFER_SIZE - 2);
+        }
+    }
+
+    #[test]
+    fn mirror_oversize_data_still_frames_the_next_envelope() {
+        for delayed_354 in [false, true] {
+            let mut sm = SmtpStateMachine::new();
+            sm.process_client_data(b"DATA\r\n");
+            if !delayed_354 {
+                sm.process_server_response(b"354 send mail\r\n");
+            }
+            let block = vec![b'a'; 64 * 1024];
+            for _ in 0..MAX_DATA_BUFFER_SIZE / block.len() {
+                sm.process_client_data(&block);
+            }
+            for part in [
+                &b"overflow\r"[..],
+                b"\n.",
+                b"\r",
+                b"\nMAIL FROM:<b@example.test>\r\nBDAT 4 LAST\r\nnext",
+            ] {
+                sm.process_client_data(part);
+            }
+            if delayed_354 {
+                sm.process_server_response(b"354 send mail\r\n");
+            }
+            let messages = sm.take_completed_messages();
+            assert_eq!(messages.len(), 2, "delayed 354 = {delayed_354}");
+            assert_eq!(messages[0].data.len(), MAX_DATA_BUFFER_SIZE);
+            assert!(!messages[0].is_complete);
+            assert_eq!(messages[1].data.as_ref(), b"next");
+            assert!(messages[1].is_complete);
+        }
+    }
+
+    #[test]
     fn test_take_pending_email_for_close_unstuffs_and_marks_complete() {
         let mut sm = SmtpStateMachine::new();
 
@@ -2323,6 +2553,69 @@ mod tests {
         let messages = sm.take_completed_messages();
         assert_eq!(messages.len(), 1);
         assert!(String::from_utf8_lossy(&messages[0].data).contains("body line"));
+    }
+
+    #[test]
+    fn finished_data_releases_storage_before_the_next_command() {
+        let mut sm = smtp_machine_in_data_mode();
+        sm.process_client_data(&vec![b'x'; 131_072]);
+        assert!(sm.data_buffer.capacity() >= 131_072);
+        sm.process_client_data(b"\r\n.\r\n");
+        let first = sm.take_completed_transaction();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].data.len(), 131_072);
+        assert_eq!(sm.data_buffer.capacity(), 0);
+    }
+
+    #[test]
+    fn following_bdat_final_reply_belongs_to_its_message() {
+        let mut sm = smtp_machine_in_data_mode();
+        sm.process_client_data(
+            b"body\r\n.\r\nMAIL FROM:<>\r\nRCPT TO:<u@example.org>\r\nBDAT 2 LAST\r\nok",
+        );
+        assert_eq!(sm.take_completed_transaction()[0].data.as_ref(), b"body");
+        assert_eq!(sm.take_completed_transaction()[0].data.as_ref(), b"ok");
+        let replies = sm.process_server_response(b"452 4.2.2 mailbox full\r\n");
+        assert!(replies[0].is_message_transaction);
+    }
+
+    #[test]
+    fn data_terminator_split_across_packets_preserves_body_and_next_command() {
+        for split in 1..DATA_TERMINATOR.len() {
+            let mut sm = smtp_machine_in_data_mode();
+            let body = b"Subject: split\r\n\r\n..body";
+            assert!(sm.process_client_data(body).is_empty());
+            assert!(sm.process_client_data(&DATA_TERMINATOR[..split]).is_empty());
+
+            let tail = [&DATA_TERMINATOR[split..], b"QUIT\r\n"].concat();
+            let cmds = sm.process_client_data(&tail);
+            assert_eq!(cmds.as_slice(), &[SmtpCommand::DataEnd, SmtpCommand::Quit]);
+            let messages = sm.take_completed_messages();
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].is_complete);
+            assert_eq!(&messages[0].data[..], b"Subject: split\r\n\r\n.body");
+        }
+    }
+
+    #[test]
+    fn late_prepend_completes_data_terminator_at_the_join() {
+        let mut sm = smtp_machine_in_data_mode();
+        assert!(sm.process_client_data(b"\n.\r\nQUIT\r\n").is_empty());
+        let cmds = sm.prepend_pending_client_data(b"ok\r");
+        assert_eq!(cmds.as_slice(), &[SmtpCommand::DataEnd, SmtpCommand::Quit]);
+        let messages = sm.take_completed_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].is_complete);
+        assert_eq!(&messages[0].data[..], b"ok");
+    }
+
+    #[test]
+    fn released_data_buffer_can_receive_a_shorter_body() {
+        let mut sm = smtp_machine_in_data_mode();
+        sm.process_client_data(b"buffered data from the capture");
+        sm.clear_data_buffer();
+        sm.process_client_data(b"ok\r\n.\r\n");
+        assert_eq!(sm.take_completed_emails(), [Bytes::from_static(b"ok")]);
     }
 
     #[test]

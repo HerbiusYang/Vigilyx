@@ -288,7 +288,10 @@ fn extract_pdf_text_with_coverage(data: &[u8], complete: &mut bool) -> Option<St
 
     extract_pdf_text_operators(&String::from_utf8_lossy(data), &mut text, &mut budget);
 
-    for layer in inflate_pdf_flate_streams(data, &mut budget) {
+    for layer in inflate_pdf_flate_streams(data, &mut budget)
+        .into_iter()
+        .flatten()
+    {
         extract_pdf_text_operators(&String::from_utf8_lossy(&layer), &mut text, &mut budget);
         if text.len() >= MAX_EXTRACT_LEN {
             budget.complete = false;
@@ -455,14 +458,202 @@ fn dict_declares_flate(dict: &[u8]) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfStreamUse {
+    IccProfile,
+    TrueTypeFont,
+    Other,
+}
+
+type PdfStreamUses = std::collections::HashMap<(u32, u16), PdfStreamUse>;
+
+/// Only give a stream a non-content role when every visible reference agrees.
+/// Strange or additional references conservatively keep the normal text pass.
+fn pdf_stream_uses(data: &[u8], budget: &mut PdfExtractionBudget) -> PdfStreamUses {
+    use std::sync::LazyLock;
+
+    static REFERENCE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(
+            r"(?-u)([0-9]+)(?:[\x00\t\n\x0c\r ]+|%[^\r\n]*[\r\n])+([0-9]+)(?:[\x00\t\n\x0c\r ]+|%[^\r\n]*[\r\n])+R",
+        ).expect("constant PDF reference expression")
+    });
+    // Object streams can hide additional indirect consumers. Without a
+    // complete object graph, keep the conservative behaviour for these PDFs.
+    if data
+        .split(|&b| b == b'/')
+        .skip(1)
+        .filter(|name| matches!(name.first(), Some(b'O' | b'#')))
+        .any(|name| {
+            vigilyx_core::magic_bytes::normalize_pdf_name_escapes(&name[..name.len().min(18)])
+                .starts_with(b"ObjStm")
+        })
+    {
+        return PdfStreamUses::new();
+    }
+    let mut uses = PdfStreamUses::new();
+    for (index, capture) in REFERENCE.captures_iter(data).enumerate() {
+        if index >= MAX_PDF_STREAM_CANDIDATES * 4 || !budget.within_deadline() {
+            return PdfStreamUses::new();
+        }
+        let whole = capture.get(0).unwrap();
+        if data
+            .get(whole.end())
+            .is_some_and(|&b| b != 0 && !pdf_delimiter(b))
+        {
+            continue;
+        }
+        let previous = data[..whole.start()].trim_ascii_end();
+        let role = if previous.ends_with(b"/FontFile2") {
+            PdfStreamUse::TrueTypeFont
+        } else if previous.ends_with(b"/ICCBased") {
+            PdfStreamUse::IccProfile
+        } else {
+            PdfStreamUse::Other
+        };
+        if let (Some(number), Some(generation)) = (pdf_number(&capture[1]), pdf_number(&capture[2]))
+        {
+            uses.entry((number, generation))
+                .and_modify(|old| {
+                    if *old != role {
+                        *old = PdfStreamUse::Other
+                    }
+                })
+                .or_insert(role);
+        }
+    }
+    uses
+}
+
+fn pdf_number<T: std::str::FromStr>(value: &[u8]) -> Option<T> {
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+fn pdf_stream_id(before_dict: &[u8]) -> Option<(u32, u16)> {
+    let start = before_dict.len().saturating_sub(128);
+    let prefix = &before_dict[start..];
+    let mut tokens = prefix
+        .rsplit(u8::is_ascii_whitespace)
+        .filter(|part| !part.is_empty());
+    if tokens.next()? != b"obj" {
+        return None;
+    }
+    let generation = pdf_number(tokens.next()?)?;
+    let number = tokens.next()?;
+    if start > 0
+        && number.as_ptr() == prefix.as_ptr()
+        && !before_dict[start - 1].is_ascii_whitespace()
+    {
+        return None;
+    }
+    Some((pdf_number(number)?, generation))
+}
+
+fn pdf_be32(bytes: &[u8]) -> usize {
+    u32::from_be_bytes(bytes.try_into().expect("four-byte resource field")) as usize
+}
+
+/// Verify the binary header, directory and declared lengths. A PDF name or
+/// magic value alone does not establish that the stream contains no page text.
+fn verified_pdf_resource(layer: &[u8], usage: PdfStreamUse) -> bool {
+    let (directory_start, entry_size, count) = match usage {
+        PdfStreamUse::IccProfile
+            if layer.len() >= 132
+                && &layer[36..40] == b"acsp"
+                && matches!(&layer[16..20], b"GRAY" | b"RGB " | b"CMYK")
+                && matches!(&layer[20..24], b"XYZ " | b"Lab ")
+                && pdf_be32(&layer[..4]) == layer.len() =>
+        {
+            (132, 12, pdf_be32(&layer[128..132]))
+        }
+        PdfStreamUse::TrueTypeFont
+            if layer.len() >= 12 && matches!(&layer[..4], b"true" | b"\x00\x01\x00\x00") =>
+        {
+            (12, 16, u16::from_be_bytes([layer[4], layer[5]]) as usize)
+        }
+        _ => return false,
+    };
+    // Resource recognition is optional. Keep unusual directories on the
+    // normal scanning path and bound the scratch space and sort cost.
+    if count == 0 || count > 512 || count > (layer.len() - directory_start) / entry_size {
+        return false;
+    }
+    let directory_end = directory_start + count * entry_size;
+    let entries = &layer[directory_start..directory_end];
+    let mut ranges = Vec::with_capacity(count);
+    let mut has_text_mapping = false;
+    let mut has_header = false;
+    for entry in entries.chunks_exact(entry_size) {
+        let start = pdf_be32(&entry[entry_size - 8..entry_size - 4]);
+        let len = pdf_be32(&entry[entry_size - 4..]);
+        if len == 0
+            || start < directory_end
+            || !start.is_multiple_of(4)
+            || start > layer.len()
+            || len > layer.len() - start
+        {
+            return false;
+        }
+        let table = &layer[start..start + len];
+        if usage == PdfStreamUse::IccProfile && table.len() < 8 {
+            return false;
+        }
+        ranges.push((start, start + len));
+        has_text_mapping |= &entry[..4] == b"cmap"
+            && table.len() >= 12
+            && table[..2] == [0, 0]
+            && table[2..4] != [0, 0];
+        has_header |=
+            &entry[..4] == b"head" && table.get(12..16) == Some(&[0x5f, 0x0f, 0x3c, 0xf5]);
+    }
+    if usage == PdfStreamUse::TrueTypeFont && !(has_header && has_text_mapping) {
+        return false;
+    }
+    // ICC tags can share the same data. Otherwise require every byte after
+    // the directory to belong to a table or to its zero alignment padding.
+    ranges.sort_unstable();
+    ranges.dedup();
+    let mut previous_end = directory_end;
+    for (start, end) in ranges {
+        if start != previous_end.next_multiple_of(4)
+            || layer[previous_end..start].iter().any(|&b| b != 0)
+        {
+            return false;
+        }
+        previous_end = end;
+    }
+    if layer.len() - previous_end > 3 || layer[previous_end..].iter().any(|&b| b != 0) {
+        return false;
+    }
+    // A resource with apparent content instructions is ambiguous. Keep scanning
+    // it so ordinary page or form text cannot disappear through this exception.
+    let drawing_operator = layer
+        .split(|&b| b == 0 || pdf_delimiter(b))
+        .any(|word| matches!(word, b"BT" | b"Tj" | b"TJ" | b"Do" | b"BI"));
+    let quoted_operand = layer.iter().enumerate().any(|(index, byte)| {
+        matches!(byte, b'\'' | b'"')
+            && matches!(
+                layer[..index]
+                    .iter()
+                    .rev()
+                    .find(|&&b| b != 0 && !b.is_ascii_whitespace()),
+                Some(b')' | b'>')
+            )
+    });
+    !drawing_operator && !quoted_operand
+}
+
 /// Inflate the FlateDecode streams of a PDF, each bounded by
 /// MAX_PDF_STREAM_INFLATE_BYTES and all together by
 /// MAX_PDF_TOTAL_INFLATE_BYTES. Streams failing to inflate are skipped;
 /// extraction continues on the remaining layers.
-fn inflate_pdf_flate_streams(data: &[u8], budget: &mut PdfExtractionBudget) -> Vec<Vec<u8>> {
+fn inflate_pdf_flate_streams(
+    data: &[u8],
+    budget: &mut PdfExtractionBudget,
+) -> Vec<Option<Vec<u8>>> {
     use flate2::read::ZlibDecoder;
 
     let mut layers = Vec::new();
+    let mut resource_uses = None;
     let mut cursor = 0usize;
     let mut total_budget = MAX_PDF_TOTAL_INFLATE_BYTES;
 
@@ -558,7 +749,27 @@ fn inflate_pdf_flate_streams(data: &[u8], budget: &mut PdfExtractionBudget) -> V
         }
         if !layer.is_empty() {
             total_budget = total_budget.saturating_sub(layer.len());
-            layers.push(layer);
+            let candidate = if layer.len() >= 132 && &layer[36..40] == b"acsp" {
+                Some(PdfStreamUse::IccProfile)
+            } else if layer.starts_with(b"true") || layer.starts_with(b"\x00\x01\x00\x00") {
+                Some(PdfStreamUse::TrueTypeFont)
+            } else {
+                None
+            };
+            let mut resource = false;
+            if let Some(role) = candidate
+                && let Some(id) = pdf_stream_id(&data[..dict_start])
+                && budget.charge_work(layer.len())
+            {
+                if resource_uses.is_none() && budget.charge_work(data.len()) {
+                    resource_uses = Some(pdf_stream_uses(data, budget));
+                }
+                resource = resource_uses.as_ref().and_then(|uses| uses.get(&id)) == Some(&role)
+                    && verified_pdf_resource(&layer, role);
+            }
+            // Charge every inflated stream against both limits, even when its
+            // binary directory confirms it is a font or colour profile.
+            layers.push((!resource).then_some(layer));
         }
     }
     if (layers.len() >= MAX_PDF_STREAMS_TO_INFLATE || total_budget == 0)
@@ -1271,6 +1482,105 @@ mod tests {
         let extracted = extract_text_with_coverage(&pdf, Some(DetectedFileType::Pdf));
         assert!(extracted.complete);
         assert!(extracted.text.unwrap().contains("Routine document marker"));
+    }
+
+    fn pdf_with_resource(reference_dict: &str, binary: &[u8]) -> Vec<u8> {
+        let mut pdf =
+            format!("%PDF-1.4\n1 0 obj\n<< /Contents 2 0 R {reference_dict} >>\nendobj\n")
+                .into_bytes();
+        for (number, data) in [
+            (2, b"BT (Ordinary meeting minutes) Tj ET".as_slice()),
+            (3, binary),
+        ] {
+            let compressed = zlib_compress(data);
+            pdf.extend_from_slice(
+                format!(
+                    "{number} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                    compressed.len()
+                )
+                .as_bytes(),
+            );
+            pdf.extend_from_slice(&compressed);
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        pdf
+    }
+
+    fn sample_gray_icc() -> Vec<u8> {
+        let mut bytes = vec![0u8; 160];
+        bytes[..4].copy_from_slice(&160u32.to_be_bytes());
+        bytes[12..24].copy_from_slice(b"mntrGRAYXYZ ");
+        bytes[36..40].copy_from_slice(b"acsp");
+        bytes[128..132].copy_from_slice(&1u32.to_be_bytes());
+        bytes[132..136].copy_from_slice(b"desc");
+        bytes[136..140].copy_from_slice(&144u32.to_be_bytes());
+        bytes[140..144].copy_from_slice(&16u32.to_be_bytes());
+        bytes[144..148].copy_from_slice(b"text");
+        bytes[152] = b'('; // Binary bytes are not PDF content operators.
+        bytes
+    }
+
+    fn sample_true_type_directory() -> Vec<u8> {
+        let mut bytes = vec![0u8; 112];
+        bytes[..4].copy_from_slice(b"true");
+        bytes[4..6].copy_from_slice(&2u16.to_be_bytes());
+        for (i, tag, offset, size) in [(12, b"cmap", 44u32, 12u32), (28, b"head", 56, 54)] {
+            bytes[i..i + 4].copy_from_slice(tag);
+            bytes[i + 8..i + 12].copy_from_slice(&offset.to_be_bytes());
+            bytes[i + 12..i + 16].copy_from_slice(&size.to_be_bytes());
+        }
+        bytes[46..48].copy_from_slice(&1u16.to_be_bytes());
+        bytes[68..72].copy_from_slice(&[0x5f, 0x0f, 0x3c, 0xf5]);
+        bytes[100] = b'(';
+        bytes
+    }
+
+    #[test]
+    fn pdf_page_with_confirmed_binary_resources_keeps_complete_text_coverage() {
+        for (reference, bytes) in [
+            ("/ColorSpace [/ICCBased 3 0 R]", sample_gray_icc()),
+            ("/FontFile2 3 0 R", sample_true_type_directory()),
+        ] {
+            let result = extract_text_with_coverage(
+                &pdf_with_resource(reference, &bytes),
+                Some(DetectedFileType::Pdf),
+            );
+            assert_eq!(result.text.as_deref(), Some("Ordinary meeting minutes"));
+            assert!(result.complete);
+        }
+    }
+
+    #[test]
+    fn ambiguous_mislabeled_or_damaged_resource_cannot_clear_incomplete_coverage() {
+        let profile = sample_gray_icc();
+        let mut bad_directory = profile.clone();
+        bad_directory[136..140].copy_from_slice(&500u32.to_be_bytes());
+        let mut unclaimed_bytes = profile.clone();
+        unclaimed_bytes[140..144].copy_from_slice(&8u32.to_be_bytes());
+        for (reference, data) in [
+            ("", &profile),
+            ("/FontFile2 3 0 R", &profile),
+            (
+                "/ColorSpace [/ICCBased 3 0 R] /OtherContents [3 0 R]",
+                &profile,
+            ),
+            ("/ColorSpace [/ICCBased 3 0 R] /Type /ObjStm", &profile),
+            ("/ColorSpace [/ICCBased 3 0 R]", &bad_directory),
+            ("/ColorSpace [/ICCBased 3 0 R]", &unclaimed_bytes),
+        ] {
+            let result = extract_text_with_coverage(
+                &pdf_with_resource(reference, data),
+                Some(DetectedFileType::Pdf),
+            );
+            assert_eq!(result.text.as_deref(), Some("Ordinary meeting minutes"));
+            assert!(!result.complete, "{reference}");
+        }
+        let mut profile_with_text = sample_gray_icc();
+        profile_with_text[150..158].copy_from_slice(b"BT (x) '");
+        assert!(!verified_pdf_resource(
+            &profile_with_text,
+            PdfStreamUse::IccProfile
+        ));
     }
 
     #[test]

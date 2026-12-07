@@ -42,7 +42,6 @@ use vigilyx_engine::modules::link_scan::LinkScanModule;
 use vigilyx_engine::modules::mime_scan::MimeScanModule;
 use vigilyx_engine::modules::prompt_injection_scan::PromptInjectionScanModule;
 use vigilyx_engine::modules::rmm_detect::RmmDetectModule;
-use vigilyx_engine::modules::toad_detect::ToadDetectModule;
 use vigilyx_engine::pipeline::config::VerdictConfig;
 use vigilyx_engine::pipeline::verdict::{
     ScenarioPatternLists, aggregate_verdict_with_session, set_runtime_scenario_patterns,
@@ -212,7 +211,6 @@ fn local_modules(lists: &EffectiveKeywordLists) -> Vec<Arc<dyn SecurityModule>> 
         Arc::new(AitmDetectModule::new()),
         Arc::new(RmmDetectModule::new()),
         Arc::new(PromptInjectionScanModule::new()),
-        Arc::new(ToadDetectModule::new()),
         Arc::new(SemanticScanModule::new(None)),
     ]
 }

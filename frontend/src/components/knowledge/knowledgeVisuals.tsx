@@ -445,10 +445,10 @@ function TopicIllustration({ topicId, language }: { topicId: TopicId; language: 
           <>
             <ArtPanel x={30} y={132} w={170} h={96} title={pickText(copy('SMTP 邮件', 'SMTP message'), language)} subtitle={pickText(copy('DATA 完成 / BDAT LAST', 'DATA complete / BDAT LAST'), language)} accent="#60a5fa" />
             <ArtPanel x={240} y={115} w={210} h={130} title={pickText(copy('内联判定', 'Inline verdict'), language)} subtitle={pickText(copy('风险等级 + 检查完整性', 'Threat level + coverage'), language)} accent="#22d3ee" />
-            <ArtPanel x={520} y={38} w={190} h={82} title={pickText(copy('中继候选', 'Relay candidate'), language)} subtitle={pickText(copy('Safe/Low 完整 · fail-open', 'Safe/Low complete · fail-open'), language)} accent="#34d399" />
+            <ArtPanel x={520} y={38} w={190} h={82} title={pickText(copy('中继候选', 'Relay candidate'), language)} subtitle={pickText(copy('Safe/Low 且覆盖完整', 'Safe/Low with complete coverage'), language)} accent="#34d399" />
             <ArtPanel x={738} y={38} w={202} h={100} title={pickText(copy('出站 DLP', 'Outbound DLP'), language)} subtitle={pickText(copy('仅在中继路径执行处置', 'Enforced on relay path only'), language)} accent="#f59e0b" />
             <ArtPanel x={520} y={144} w={420} h={82} title={pickText(copy('威胁处置', 'Threat disposition'), language)} subtitle={pickText(copy('Safe/Low 覆盖缺口或 Medium/High → 隔离 · Critical → 拒绝', 'Safe/Low coverage gap or Medium/High → quarantine · Critical → reject'), language)} accent="#f59e0b" />
-            <ArtPanel x={520} y={248} w={420} h={82} title={pickText(copy('阻断性执行失败', 'Blocking execution failure'), language)} subtitle={pickText(copy('默认 451 · fail-open → 中继 / 出站 DLP', 'Default 451 · fail-open → relay / outbound DLP'), language)} accent="#ef4444" />
+            <ArtPanel x={520} y={248} w={420} h={82} title={pickText(copy('阻断性执行失败', 'Blocking execution failure'), language)} subtitle={pickText(copy('451 · 暂缓投递', '451 · defer delivery'), language)} accent="#ef4444" />
             <ArtArrow x1={200} y1={180} x2={240} y2={180} />
             <ArtArrow x1={450} y1={180} x2={520} y2={79} />
             <ArtArrow x1={450} y1={180} x2={520} y2={185} />

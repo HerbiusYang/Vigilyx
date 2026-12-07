@@ -88,7 +88,7 @@ const DLP_MAX_SCAN_LEN: usize = 512 * 1024; // 512 KiB
 const DLP_SCAN_OVERLAP: usize = 256;
 
 /// 全文扫描总上限，跟随 body 临时文件读取上限 (50 MB)。
-const DLP_MAX_TOTAL_SCAN_LEN: usize = super::MAX_TEMP_BODY_READ_BYTES;
+pub(super) const DLP_MAX_TOTAL_SCAN_LEN: usize = super::MAX_TEMP_BODY_READ_BYTES;
 
 /// 单类别命中值硬上限 (B1)。
 ///
@@ -222,21 +222,20 @@ pub fn extract_user(session: &vigilyx_core::HttpSession) -> Option<String> {
 /// B1: 每类别命中值硬上限 `DLP_MAX_MATCHES_PER_CATEGORY` (超出截断并置
 /// `truncated`), 窗口循环带 wall-clock 预算自查 (超预算返回 partial 结果)。
 pub fn scan_text(text: &str) -> DlpScanResult {
-    // Step 1: 总上限截断 (UTF-8 边界安全)
-    let text = if text.len() > DLP_MAX_TOTAL_SCAN_LEN {
-        let mut end = DLP_MAX_TOTAL_SCAN_LEN;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
-    } else {
-        text
+    scan_text_with_limit(text, DLP_MAX_TOTAL_SCAN_LEN)
+}
+
+fn scan_text_with_limit(text: &str, byte_limit: usize) -> DlpScanResult {
+    let end = text.floor_char_boundary(byte_limit);
+    let mut merged = DlpScanResult {
+        truncated: end < text.len(),
+        ..Default::default()
     };
+    let text = &text[..end];
 
     // Step 2: 分窗扫描并合并结果 (重叠区重复命中在合并时按值去重)
     // wall-clock 预算自查: spawn_blocking 不可取消, 超预算返回 partial 结果
     let scan_started = std::time::Instant::now();
-    let mut merged = DlpScanResult::default();
     // Thresholding must use the distinct raw values, not the masked strings
     // exposed in `details`: every amount with the same unit is intentionally
     // rendered as `***<unit>` and would otherwise collapse to one value.

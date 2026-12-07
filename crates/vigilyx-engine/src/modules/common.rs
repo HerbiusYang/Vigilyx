@@ -43,6 +43,18 @@ fn normalize_address_header(input: &str) -> String {
     decode_rfc2047(collapsed.trim())
 }
 
+fn extend_malformed_domain_suffix<'a>(haystack: &'a str, matched: regex::Match<'a>) -> &'a str {
+    let tail = &haystack[matched.end()..];
+    if !tail.starts_with('_') {
+        return matched.as_str();
+    }
+    let extra_len = tail
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .count();
+    &haystack[matched.start()..matched.end() + extra_len]
+}
+
 fn extract_email_address(addr: &str) -> Option<String> {
     let normalized = normalize_address_header(addr);
     if normalized.is_empty() {
@@ -55,13 +67,13 @@ fn extract_email_address(addr: &str) -> Option<String> {
     {
         let candidate = &normalized[start + 1..start + end_rel];
         if let Some(m) = RE_EMAIL_ADDR.find(candidate) {
-            return Some(m.as_str().to_ascii_lowercase());
+            return Some(extend_malformed_domain_suffix(candidate, m).to_ascii_lowercase());
         }
     }
 
     RE_EMAIL_ADDR
         .find(&normalized)
-        .map(|m| m.as_str().to_ascii_lowercase())
+        .map(|m| extend_malformed_domain_suffix(&normalized, m).to_ascii_lowercase())
 }
 
 pub fn extract_domain_from_email(addr: &str) -> Option<String> {
@@ -158,6 +170,13 @@ pub fn is_operational_delivery_alert_text(mail_from: &str, text: &str) -> bool {
 /// policy so header, identity, and link modules cannot disagree about the
 /// same parent/subdomain relationship.
 pub fn organizational_domain(domain: &str) -> Option<String> {
+    organizational_domain_in(domain, &module_data())
+}
+
+pub(crate) fn organizational_domain_in(
+    domain: &str,
+    registry: &crate::module_data::ModuleDataRegistry,
+) -> Option<String> {
     let normalized = domain
         .trim()
         .trim_start_matches('.')
@@ -179,16 +198,7 @@ pub fn organizational_domain(domain: &str) -> Option<String> {
         return None;
     }
 
-    let public_suffix_labels = module_data()
-        .get_list("compound_tlds")
-        .iter()
-        .filter_map(|suffix| {
-            let suffix = suffix.trim_start_matches('.').to_ascii_lowercase();
-            (normalized == suffix || normalized.ends_with(&format!(".{suffix}")))
-                .then(|| suffix.split('.').count())
-        })
-        .max()
-        .unwrap_or(1);
+    let public_suffix_labels = registry.public_suffix_labels(&normalized);
 
     if labels.len() <= public_suffix_labels {
         return Some(normalized);
@@ -275,7 +285,10 @@ pub fn domains_share_sender_organization(left: &str, right: &str) -> bool {
 }
 
 fn same_explicit_brand_group(left: &str, right: &str) -> bool {
-    const GROUPS: &[&[&str]] = &[&["hundsun.cn", "hundsun.com", "hs.net"]];
+    const GROUPS: &[&[&str]] = &[
+        &["hundsun.cn", "hundsun.com", "hs.net"],
+        &["ehicar.cn", "1hai.cn"],
+    ];
     let (Some(left_org), Some(right_org)) =
         (organizational_domain(left), organizational_domain(right))
     else {
@@ -284,6 +297,39 @@ fn same_explicit_brand_group(left: &str, right: &str) -> bool {
     GROUPS
         .iter()
         .any(|group| group.contains(&left_org.as_str()) && group.contains(&right_org.as_str()))
+}
+
+/// Return true only for inert `javascript:` placeholder URIs commonly emitted by
+/// email HTML templates (e.g. `javascript:void(0)`, `javascript: void(0);`,
+/// `javascript:;`, `javascript:return false;`). Any URI executing functions,
+/// accessing DOM/cookies, or evaluating expressions returns false.
+pub fn is_benign_noop_javascript_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    let Some(rest) = trimmed.strip_prefix("javascript:").or_else(|| {
+        trimmed
+            .get(..11)
+            .filter(|p| p.eq_ignore_ascii_case("javascript:"))
+            .map(|_| &trimmed[11..])
+    }) else {
+        return false;
+    };
+    let compact: String = rest
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let normalized = compact.trim_end_matches(';');
+    matches!(
+        normalized,
+        "" | "void(0)"
+            | "void0"
+            | "void('')"
+            | "void(\"\")"
+            | "returnfalse"
+            | "false"
+            | "null"
+            | "undefined"
+    )
 }
 
 fn registrable_brand_label(domain: &str) -> Option<String> {
@@ -1405,5 +1451,50 @@ U29tZSBuZXN0ZWQgcGF5bG9hZA==\r\n";
         assert!(!is_probable_cloud_asset_url(
             "https://bucket.s3.amazonaws.com/login/index.html?token=abc"
         ));
+    }
+
+    #[test]
+    fn test_extract_domain_preserves_trailing_underscore_spoof_and_strips_rfc5322_comment() {
+        assert_eq!(
+            extract_domain_from_email("admin@bank.example_"),
+            Some("bank.example_".to_string())
+        );
+        assert_eq!(
+            extract_domain_from_email("IT <admin@bank.example_>"),
+            Some("bank.example_".to_string())
+        );
+        assert_eq!(
+            extract_domain_from_email("MAILER-DAEMON@gateway.example (Mail Delivery System)"),
+            Some("gateway.example".to_string())
+        );
+    }
+
+    #[test]
+    fn test_is_benign_noop_javascript_uri_distinguishes_placeholders_from_payloads() {
+        for benign in [
+            "javascript:void(0)",
+            "javascript: void(0);",
+            "JAVASCRIPT:;",
+            "javascript: void 0",
+            "javascript: return false;",
+            "javascript:",
+        ] {
+            assert!(
+                is_benign_noop_javascript_uri(benign),
+                "expected benign noop for {benign}"
+            );
+        }
+        for malicious in [
+            "javascript:alert(1)",
+            "javascript:alert(document.cookie)",
+            "javascript:void(0);alert(1)",
+            "javascript:location.href='https://evil.example'",
+            "javascript:eval(atob('YWxlcnQoMSk='))",
+        ] {
+            assert!(
+                !is_benign_noop_javascript_uri(malicious),
+                "executable payload must not be treated as benign noop: {malicious}"
+            );
+        }
     }
 }

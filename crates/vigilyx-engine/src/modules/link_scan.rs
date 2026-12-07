@@ -674,6 +674,9 @@ impl SecurityModule for LinkScanModule {
 
             // --- 3. javascript: URI ---
             if analysis_url_lower.starts_with("javascript:") {
+                if crate::modules::common::is_benign_noop_javascript_uri(&analysis_url_lower) {
+                    continue;
+                }
                 total_score += 0.35;
                 categories.push("javascript_uri".to_string());
                 suspicious_urls.push(analysis_url.to_string());

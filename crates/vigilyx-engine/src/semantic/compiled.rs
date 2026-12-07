@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use super::constructions::ConstructionPolicy;
+use super::guards::ContextGuards;
 use crate::module_data::{ModuleDataRegistry, module_data};
 use crate::modules::content_scan::normalize_text;
 use aho_corasick::AhoCorasick;
@@ -20,11 +22,28 @@ type CompiledSlot = Arc<OnceLock<CompiledValue>>;
 pub(super) struct CompiledSemanticData {
     registry: Arc<ModuleDataRegistry>,
     values: RwLock<HashMap<(TypeId, &'static str), CompiledSlot>>,
+    marker_slots: HashMap<String, OnceLock<Box<CompiledMarkerList>>>,
+    pub(super) context_guards: OnceLock<Option<ContextGuards>>,
+    pub(super) construction_policy: OnceLock<Result<ConstructionPolicy, String>>,
 }
 
 impl CompiledSemanticData {
     pub(super) fn new(registry: Arc<ModuleDataRegistry>) -> Self {
+        // The registry is immutable. Give each configured lexical list its own
+        // lazy slot so scanning a span takes no map lock or shared Arc increment.
+        let mut marker_slots: HashMap<_, _> = registry
+            .list_names()
+            .filter(|name| !registry.get_list(name).is_empty())
+            .map(|name| (name.clone(), OnceLock::new()))
+            .collect();
+        // This lexicon also derives terms from enabled workflow policies.
+        marker_slots
+            .entry("semantic_object_markers_v1".into())
+            .or_default();
         Self {
+            marker_slots,
+            context_guards: OnceLock::new(),
+            construction_policy: OnceLock::new(),
             registry,
             values: RwLock::new(HashMap::new()),
         }
@@ -58,13 +77,17 @@ impl CompiledSemanticData {
             .expect("semantic compiled-data key includes the value type")
     }
 
-    pub(super) fn markers(&self, list: &'static str) -> Arc<CompiledMarkerList> {
-        self.cached(list, |registry| {
-            if list == "semantic_object_markers_v1" {
-                CompiledMarkerList::new(&object_lexicon(registry))
+    pub(super) fn markers(&self, list: &'static str) -> &CompiledMarkerList {
+        static EMPTY: OnceLock<CompiledMarkerList> = OnceLock::new();
+        let Some(slot) = self.marker_slots.get(list) else {
+            return EMPTY.get_or_init(|| CompiledMarkerList::new(&[]));
+        };
+        slot.get_or_init(|| {
+            Box::new(if list == "semantic_object_markers_v1" {
+                CompiledMarkerList::new(&object_lexicon(&self.registry))
             } else {
-                CompiledMarkerList::new(registry.get_list(list))
-            }
+                CompiledMarkerList::new(self.registry.get_list(list))
+            })
         })
     }
 
@@ -252,8 +275,12 @@ impl CompiledMarkerList {
     ) -> Vec<(usize, usize, usize, bool)> {
         let mut matches = Vec::new();
         if let Some(automaton) = &self.automaton {
+            let mut occurrences = automaton.find_overlapping_iter(text);
+            let Some(first) = occurrences.next() else {
+                return matches;
+            };
             let mut last_end = vec![0; self.forms.len()];
-            for found in automaton.find_overlapping_iter(text) {
+            for found in std::iter::once(first).chain(occurrences) {
                 let pattern = found.pattern().as_usize();
                 let (entry, plural, _) = &self.forms[pattern];
                 if (*plural && !allow_plural) || found.start() < last_end[pattern] {

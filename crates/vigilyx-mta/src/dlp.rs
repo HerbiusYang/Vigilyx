@@ -97,6 +97,12 @@ pub fn detect_direction(
     direction
 }
 
+/// The same coverage and threshold gate applies to SMTP and quarantine release.
+pub fn outbound_dlp_scan_is_clean(inspection: &DlpInspection, min_level: u8) -> bool {
+    inspection.complete
+        && (inspection.is_empty() || inspection.count_items_at_level(min_level) == 0)
+}
+
 /// DLP
 pub fn format_dlp_reason(result: &DlpScanResult) -> String {
     let details: Vec<String> = result

@@ -16,40 +16,49 @@ const SEMANTIC_SEEDS: [&str; 4] = [
     include_str!("../../../vigilyx-engine/src/semantic/data/relations.json"),
     include_str!("../../../vigilyx-engine/src/semantic/data/scan.json"),
 ];
+const DOMAIN_IMPERSONATION_SEED: &str =
+    include_str!("../../../../shared/schemas/domain_impersonation_seed.json");
 
 /// The complete compiled seed, shared by DB migration and engine bootstrap.
 /// Bundled JSON is parsed once; replacements from the DB still follow the
 /// engine's existing backfill and administrator-override rules.
 pub fn embedded_module_data_seed() -> &'static str {
     static SEED: LazyLock<String> = LazyLock::new(|| {
-        compose_seed(SHARED_SEED, &SEMANTIC_SEEDS)
-            .expect("bundled module-data seeds must be valid and have unique list names")
+        compose_seed(
+            SHARED_SEED,
+            &[
+                SEMANTIC_SEEDS[0],
+                SEMANTIC_SEEDS[1],
+                SEMANTIC_SEEDS[2],
+                SEMANTIC_SEEDS[3],
+                DOMAIN_IMPERSONATION_SEED,
+            ],
+        )
+        .expect("bundled module-data seeds must be valid and have unique list names")
     });
     SEED.as_str()
 }
 
-fn compose_seed(shared: &str, semantic_sources: &[&str]) -> Result<String, String> {
+fn compose_seed(shared: &str, bundled_sources: &[&str]) -> Result<String, String> {
     let mut seed: Value = serde_json::from_str(shared)
         .map_err(|error| format!("shared module-data seed JSON is invalid: {error}"))?;
     let lists = seed
         .get_mut("lists")
         .and_then(Value::as_object_mut)
         .ok_or("shared module-data seed must contain a lists object")?;
-    for source in semantic_sources {
+    for source in bundled_sources {
         let semantic: Value = serde_json::from_str(source)
-            .map_err(|error| format!("semantic module-data seed JSON is invalid: {error}"))?;
+            .map_err(|error| format!("bundled module-data seed JSON is invalid: {error}"))?;
         let semantic_lists = semantic
             .get("lists")
             .and_then(Value::as_object)
-            .ok_or("semantic module-data seed must contain a lists object")?;
+            .ok_or("bundled module-data seed must contain a lists object")?;
         for (name, entry) in semantic_lists {
             if lists.contains_key(name) {
                 return Err(format!("duplicate bundled module-data list: {name}"));
             }
             if entry.get("items").is_none() {
-                return Err(format!(
-                    "semantic module-data list is missing items: {name}"
-                ));
+                return Err(format!("bundled module-data list is missing items: {name}"));
             }
             lists.insert(name.clone(), entry.clone());
         }
@@ -69,6 +78,7 @@ mod tests {
         assert!(lists["suspicious_tlds"]["items"].is_array());
         assert!(lists["semantic_request_markers_v1"]["items"].is_array());
         assert!(lists["semantic_extortion_policy_v2"]["items"].is_object());
+        assert!(lists["domain_impersonation_targets_v1"]["items"].is_array());
         for source in SEMANTIC_SEEDS {
             let semantic: Value = serde_json::from_str(source).unwrap();
             for (name, entry) in semantic["lists"].as_object().unwrap() {

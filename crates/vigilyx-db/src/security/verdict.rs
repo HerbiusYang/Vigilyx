@@ -51,6 +51,37 @@ pub struct VerdictWithMeta {
     pub server_ip: Option<String>,
 }
 
+/// Operator-facing telemetry for the optional automatic semantic intent model.
+/// The event payload is derived from `semantic_scan.details` and never
+/// contains the inspected message body.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SemanticModelEvent {
+    pub session_id: String,
+    pub analyzed_at: String,
+    pub subject: Option<String>,
+    pub mail_from: Option<String>,
+    pub status: String,
+    pub mode: Option<String>,
+    pub model_version: Option<String>,
+    pub score: Option<f64>,
+    pub threshold: Option<f64>,
+    pub dev_threshold: Option<f64>,
+    pub flagged: Option<bool>,
+    pub inference_ms: Option<u64>,
+    pub round_trip_ms: Option<u64>,
+    pub input_truncated: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SemanticModelOverview {
+    pub enabled: bool,
+    pub model_version: Option<String>,
+    pub mode: Option<String>,
+    pub threshold: Option<f64>,
+    pub events: Vec<SemanticModelEvent>,
+}
+
 /// Single-statement UPSERT guarded by the `ux_security_verdicts_session`
 /// unique index (created in the security migration after deduping).
 ///
@@ -95,14 +126,24 @@ const REBIND_ALERTS_TO_CURRENT_VERDICT_SQL: &str = r#"
             WHERE session_id = $1 AND verdict_id <> $2
             "#;
 
-/// UPSERT conflict clause for `security_module_results`, guarded by the
+/// Fixed batch UPSERT for `security_module_results`, guarded by the
 /// `ux_module_results_session_module` unique index on (session_id, module_id)
 /// (created in the security migration after deduping historical double rows).
 ///
 /// One current row per module per session: a rescan updates the row in place
 /// (including `verdict_id`) instead of stacking a second copy next to the one
 /// from the previous analysis.
-const MODULE_RESULT_UPSERT_CLAUSE: &str = r#"
+macro_rules! module_results_upsert {
+    ($source:literal) => {
+        concat!(
+            r#"
+                INSERT INTO security_module_results
+                    (verdict_id, session_id, module_id, module_name, pillar,
+                     threat_level, confidence, categories, summary, evidence,
+                     details, duration_ms, analyzed_at, bpa_b, bpa_d, bpa_u, engine_id)
+"#,
+            $source,
+            r#"
                 ON CONFLICT (session_id, module_id) DO UPDATE SET
                     verdict_id = EXCLUDED.verdict_id,
                     module_name = EXCLUDED.module_name,
@@ -119,7 +160,21 @@ const MODULE_RESULT_UPSERT_CLAUSE: &str = r#"
                     bpa_d = EXCLUDED.bpa_d,
                     bpa_u = EXCLUDED.bpa_u,
                     engine_id = EXCLUDED.engine_id
-            "#;
+            "#
+        )
+    };
+}
+
+const UPSERT_SINGLE_MODULE_SQL: &str = module_results_upsert!(
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)"
+);
+const UPSERT_MODULE_RESULTS_SQL: &str = module_results_upsert!(
+    r#"SELECT $1, $2, incoming.* FROM UNNEST(
+                    $3::text[], $4::text[], $5::text[], $6::text[], $7::float8[],
+                    $8::text[], $9::text[], $10::text[], $11::text[], $12::int8[],
+                    $13::text[], $14::float8[], $15::float8[], $16::float8[], $17::text[]
+                ) AS incoming"#
+);
 
 /// Remove module rows from earlier analyses of the same session whose module
 /// did not run in the current analysis (module set can shrink across engine
@@ -202,6 +257,25 @@ impl VigilDb {
         Ok(())
     }
 
+    /// Commit all records needed to explain an inline SMTP decision together.
+    pub async fn store_smtp_inspection(
+        &self,
+        session: &vigilyx_core::EmailSession,
+        verdict: &SecurityVerdict,
+        results: &[&ModuleResult],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            session.id == verdict.session_id,
+            "SMTP verdict/session mismatch"
+        );
+        let mut tx = self.pool.begin().await?;
+        Self::upsert_session(&mut *tx, session).await?;
+        Self::upsert_verdict_tx(&mut tx, verdict).await?;
+        Self::upsert_module_results_tx(&mut tx, verdict.id, session.id, results).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn upsert_verdict_tx(
         tx: &mut Transaction<'_, Postgres>,
         verdict: &SecurityVerdict,
@@ -242,10 +316,7 @@ impl VigilDb {
         Ok(())
     }
 
-    /// Module (INSERT)
-    ///
-    /// VALUES INSERT, N DB ceil(N/CHUNK).
-    /// 17 x 500 = 8500,Security.
+    /// Insert a complete set of module results in bounded batches.
     ///
     /// UPSERT on (session_id, module_id) + stale-row cleanup; prefer
     /// [`insert_verdict_with_module_results`](Self::insert_verdict_with_module_results)
@@ -268,128 +339,101 @@ impl VigilDb {
         session_id: Uuid,
         results: &[&ModuleResult],
     ) -> Result<()> {
-        let sid = session_id.to_string();
-
-        if results.is_empty() {
-            // No module ran in this analysis: drop every previous row so a
-            // rescan cannot leave stale results behind.
-            sqlx::query("DELETE FROM security_module_results WHERE session_id = $1")
-                .bind(&sid)
-                .execute(&mut **tx)
-                .await?;
-            return Ok(());
-        }
-
-        const COLS_PER_ROW: usize = 17;
         const BATCH_CHUNK_SIZE: usize = 500;
-
-        // Process: JSON
-        struct PreparedModuleResult {
-            verdict_id: String,
-            session_id: String,
-            module_id: String,
-            module_name: String,
-            pillar: String,
-            threat_level: String,
-            confidence: f64,
-            categories_json: String,
-            summary: String,
-            evidence_json: String,
-            details_str: String,
-            duration_ms: i64,
-            analyzed_at: String,
-            bpa_b: Option<f64>,
-            bpa_d: Option<f64>,
-            bpa_u: Option<f64>,
-            engine_id: Option<String>,
-        }
-
+        let sid = session_id.to_string();
         let vid = verdict_id.to_string();
+        let module_ids: Vec<&str> = results.iter().map(|r| r.module_id.as_str()).collect();
 
-        let mut prepared: Vec<PreparedModuleResult> = Vec::with_capacity(results.len());
-        for r in results {
-            let (bpa_b, bpa_d, bpa_u) = match &r.bpa {
-                Some(bpa) => (Some(bpa.b), Some(bpa.d), Some(bpa.u)),
-                None => (None, None, None),
-            };
-            prepared.push(PreparedModuleResult {
-                verdict_id: vid.clone(),
-                session_id: sid.clone(),
-                module_id: r.module_id.clone(),
-                module_name: r.module_name.clone(),
-                pillar: r.pillar.to_string(),
-                threat_level: r.threat_level.to_string(),
-                confidence: r.confidence,
-                categories_json: serde_json::to_string(&r.categories)?,
-                summary: r.summary.clone(),
-                evidence_json: serde_json::to_string(&r.evidence)?,
-                details_str: serde_json::to_string(&r.details)?,
-                duration_ms: r.duration_ms as i64,
-                analyzed_at: r.analyzed_at.to_rfc3339(),
-                bpa_b,
-                bpa_d,
-                bpa_u,
-                engine_id: r.engine_id.clone(),
-            });
-        }
-
-        for chunk in prepared.chunks(BATCH_CHUNK_SIZE) {
-            let mut sql = String::from(
-                "INSERT INTO security_module_results \
-                    (verdict_id, session_id, module_id, module_name, pillar, \
-                     threat_level, confidence, categories, summary, evidence, \
-                     details, duration_ms, analyzed_at, bpa_b, bpa_d, bpa_u, engine_id) \
-                VALUES ",
-            );
-
-            let mut param_idx = 1u32;
-            for (i, _) in chunk.iter().enumerate() {
-                if i > 0 {
-                    sql.push_str(", ");
-                }
-                sql.push('(');
-                for col in 0..COLS_PER_ROW {
-                    if col > 0 {
-                        sql.push_str(", ");
-                    }
-                    sql.push('$');
-                    sql.push_str(&(param_idx + col as u32).to_string());
-                }
-                sql.push(')');
-                param_idx += COLS_PER_ROW as u32;
-            }
-            sql.push_str(MODULE_RESULT_UPSERT_CLAUSE);
-
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-            for row in chunk {
-                query = query
-                    .bind(&row.verdict_id)
-                    .bind(&row.session_id)
+        // Each array takes its elements from the same ordered slice. Optional
+        // values occupy NULL array positions, preserving their row alignment.
+        for (rows, ids) in results
+            .chunks(BATCH_CHUNK_SIZE)
+            .zip(module_ids.chunks(BATCH_CHUNK_SIZE))
+        {
+            if let [row] = rows {
+                // A singleton needs no column vectors or UNNEST on the server.
+                sqlx::query(UPSERT_SINGLE_MODULE_SQL)
+                    .bind(&vid)
+                    .bind(&sid)
                     .bind(&row.module_id)
                     .bind(&row.module_name)
-                    .bind(&row.pillar)
-                    .bind(&row.threat_level)
+                    .bind(row.pillar.to_string())
+                    .bind(row.threat_level.to_string())
                     .bind(row.confidence)
-                    .bind(&row.categories_json)
+                    .bind(serde_json::to_string(&row.categories)?)
                     .bind(&row.summary)
-                    .bind(&row.evidence_json)
-                    .bind(&row.details_str)
-                    .bind(row.duration_ms)
-                    .bind(&row.analyzed_at)
-                    .bind(row.bpa_b)
-                    .bind(row.bpa_d)
-                    .bind(row.bpa_u)
-                    .bind(&row.engine_id);
+                    .bind(serde_json::to_string(&row.evidence)?)
+                    .bind(serde_json::to_string(&row.details)?)
+                    .bind(row.duration_ms as i64)
+                    .bind(row.analyzed_at.to_rfc3339())
+                    .bind(row.bpa.as_ref().map(|bpa| bpa.b))
+                    .bind(row.bpa.as_ref().map(|bpa| bpa.d))
+                    .bind(row.bpa.as_ref().map(|bpa| bpa.u))
+                    .bind(row.engine_id.as_deref())
+                    .execute(&mut **tx)
+                    .await?;
+                continue;
             }
-            query.execute(&mut **tx).await?;
+
+            let names: Vec<_> = rows.iter().map(|r| r.module_name.as_str()).collect();
+            let pillars: Vec<_> = rows.iter().map(|r| r.pillar.to_string()).collect();
+            let levels: Vec<_> = rows.iter().map(|r| r.threat_level.to_string()).collect();
+            let confidence: Vec<_> = rows.iter().map(|r| r.confidence).collect();
+            let categories = rows
+                .iter()
+                .map(|r| serde_json::to_string(&r.categories))
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            let summaries: Vec<_> = rows.iter().map(|r| r.summary.as_str()).collect();
+            let evidence = rows
+                .iter()
+                .map(|r| serde_json::to_string(&r.evidence))
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            let details = rows
+                .iter()
+                .map(|r| serde_json::to_string(&r.details))
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            let durations: Vec<_> = rows.iter().map(|r| r.duration_ms as i64).collect();
+            let analyzed_at: Vec<_> = rows.iter().map(|r| r.analyzed_at.to_rfc3339()).collect();
+            let belief: Vec<_> = rows
+                .iter()
+                .map(|r| r.bpa.as_ref().map(|bpa| bpa.b))
+                .collect();
+            let disbelief: Vec<_> = rows
+                .iter()
+                .map(|r| r.bpa.as_ref().map(|bpa| bpa.d))
+                .collect();
+            let uncertainty: Vec<_> = rows
+                .iter()
+                .map(|r| r.bpa.as_ref().map(|bpa| bpa.u))
+                .collect();
+            let engines: Vec<_> = rows.iter().map(|r| r.engine_id.as_deref()).collect();
+
+            sqlx::query(UPSERT_MODULE_RESULTS_SQL)
+                .bind(&vid)
+                .bind(&sid)
+                .bind(ids)
+                .bind(names)
+                .bind(pillars)
+                .bind(levels)
+                .bind(confidence)
+                .bind(categories)
+                .bind(summaries)
+                .bind(evidence)
+                .bind(details)
+                .bind(durations)
+                .bind(analyzed_at)
+                .bind(belief)
+                .bind(disbelief)
+                .bind(uncertainty)
+                .bind(engines)
+                .execute(&mut **tx)
+                .await?;
         }
 
-        // Drop rows from earlier analyses whose module did not run this time.
-        let current_module_ids: Vec<String> =
-            prepared.iter().map(|p| p.module_id.clone()).collect();
+        // An empty current set removes all previous results for this session.
         sqlx::query(DELETE_STALE_MODULE_RESULTS_SQL)
             .bind(&sid)
-            .bind(&current_module_ids)
+            .bind(&module_ids)
             .execute(&mut **tx)
             .await?;
 
@@ -462,6 +506,45 @@ impl VigilDb {
         .await?;
 
         rows.into_iter().map(|r| r.into_module_result()).collect()
+    }
+
+    /// Return recent automatic semantic-model outcomes without exposing
+    /// message content. A model outcome is present only when the optional
+    /// intent model was configured and produced a diagnostic record.
+    pub async fn get_semantic_model_overview(&self, limit: u32) -> Result<SemanticModelOverview> {
+        let limit = i64::from(limit.clamp(1, 100));
+        let rows = sqlx::query_as::<_, SemanticModelEventRow>(
+            r#"
+            SELECT smr.session_id, smr.analyzed_at, smr.details,
+                   s.subject, s.mail_from
+            FROM security_module_results smr
+            LEFT JOIN sessions s ON s.id = smr.session_id
+            WHERE smr.module_id = 'semantic_scan'
+              AND smr.details IS NOT NULL
+              AND smr.details::jsonb ? 'semantic_intent_model'
+            ORDER BY smr.analyzed_at DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let events = rows
+            .into_iter()
+            .filter_map(SemanticModelEventRow::into_event)
+            .collect::<Vec<_>>();
+        let model_version = events.first().and_then(|event| event.model_version.clone());
+        let mode = events.first().and_then(|event| event.mode.clone());
+        let threshold = events.first().and_then(|event| event.threshold);
+
+        Ok(SemanticModelOverview {
+            enabled: !events.is_empty(),
+            model_version,
+            mode,
+            threshold,
+            events,
+        })
     }
 
     /// Security (metadata, Used for)
@@ -554,6 +637,46 @@ impl VigilDb {
         Ok(stats)
     }
 
+    /// Compute security stats scoped to a requested delivery-comparison window.
+    /// The default `AllHistory` path delegates to the cached overview method;
+    /// windowed views (`24h`/`7d`/`30d`) query PostgreSQL directly using the
+    /// timestamp index.
+    pub async fn get_security_stats_for_window(
+        &self,
+        window: crate::security::delivery::DeliveryStatsWindow,
+    ) -> Result<vigilyx_core::security::SecurityStats> {
+        if window == crate::security::delivery::DeliveryStatsWindow::AllHistory {
+            return self.get_security_stats().await;
+        }
+        let terminal_mail_servers = self.resolve_terminal_mail_servers().await;
+        self.compute_security_stats_with_terminal_mail_servers_window_and_hook(
+            terminal_mail_servers,
+            window,
+            || async { Ok(()) },
+        )
+        .await
+    }
+
+    async fn resolve_terminal_mail_servers(&self) -> Vec<String> {
+        let mut terminal_mail_servers = self
+            .get_capture_inbound_target_ips()
+            .await
+            .unwrap_or_default();
+        if terminal_mail_servers.is_empty()
+            && let Ok(raw) = std::env::var("INBOUND_MAIL_SERVERS")
+        {
+            terminal_mail_servers.extend(
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|ip| !ip.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        let mut terminal_mail_servers = terminal_mail_servers.into_iter().collect::<Vec<_>>();
+        terminal_mail_servers.sort_unstable();
+        terminal_mail_servers
+    }
+
     async fn compute_security_stats(&self) -> Result<vigilyx_core::security::SecurityStats> {
         self.compute_security_stats_with_interquery_hook(|| async { Ok(()) })
             .await
@@ -572,33 +695,20 @@ impl VigilDb {
         // security vendor, so it must never enter the vendor comparison rows.
         // Keep an environment fallback for older installations without the UI
         // preference row.
-        let mut terminal_mail_servers = self
-            .get_capture_inbound_target_ips()
-            .await
-            .unwrap_or_default();
-        if terminal_mail_servers.is_empty()
-            && let Ok(raw) = std::env::var("INBOUND_MAIL_SERVERS")
-        {
-            terminal_mail_servers.extend(
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|ip| !ip.is_empty())
-                    .map(str::to_string),
-            );
-        }
-        let mut terminal_mail_servers = terminal_mail_servers.iter().cloned().collect::<Vec<_>>();
-        terminal_mail_servers.sort_unstable();
+        let terminal_mail_servers = self.resolve_terminal_mail_servers().await;
 
-        self.compute_security_stats_with_terminal_mail_servers_and_hook(
+        self.compute_security_stats_with_terminal_mail_servers_window_and_hook(
             terminal_mail_servers,
+            crate::security::delivery::DeliveryStatsWindow::AllHistory,
             interquery_hook,
         )
         .await
     }
 
-    async fn compute_security_stats_with_terminal_mail_servers_and_hook<F, Fut>(
+    async fn compute_security_stats_with_terminal_mail_servers_window_and_hook<F, Fut>(
         &self,
         mut terminal_mail_servers: Vec<String>,
+        window: crate::security::delivery::DeliveryStatsWindow,
         interquery_hook: F,
     ) -> Result<vigilyx_core::security::SecurityStats>
     where
@@ -607,6 +717,7 @@ impl VigilDb {
     {
         terminal_mail_servers.sort_unstable();
         terminal_mail_servers.dedup();
+        let lookback_secs: Option<f64> = window.lookback_seconds().map(|s| s as f64);
 
         // The overall counters and per-node comparison are intentionally two
         // statements, but one API response must represent one database instant.
@@ -740,6 +851,11 @@ impl VigilDb {
                 SELECT c.chain_id, c.first_threat_level
                 FROM email_delivery_chains c
                 WHERE vigilyx_text_timestamptz(c.first_seen_at) <= NOW()
+                  AND (
+                      $2::DOUBLE PRECISION IS NULL
+                      OR vigilyx_text_timestamptz(c.first_seen_at)
+                         >= NOW() - make_interval(secs => $2::DOUBLE PRECISION)
+                  )
                   AND COALESCE((
                       SELECT MAX(vigilyx_text_timestamptz(last_hop.observed_at))
                       FROM email_delivery_hops last_hop
@@ -754,27 +870,51 @@ impl VigilDb {
                 INNER JOIN email_delivery_hops h ON h.chain_id = c.chain_id
                 WHERE vigilyx_text_timestamptz(h.observed_at) <= NOW()
                   AND NOT (h.server_ip = ANY($1))
-            ), node_keys AS MATERIALIZED (
-                -- Receiving-side observation: needed for explicit rejection
-                -- and for reporting action-coverage gaps.
+            ), node_outbound_baseline AS MATERIALIZED (
+                SELECT
+                    g.node_ip,
+                    (
+                        SELECT MIN(vigilyx_text_timestamptz(out_h.observed_at))
+                        FROM email_delivery_hops out_h
+                        WHERE out_h.client_ip = g.node_ip
+                          AND out_h.server_ip <> out_h.client_ip
+                          AND vigilyx_text_timestamptz(out_h.observed_at) <= NOW()
+                    ) AS first_outbound_at
+                FROM gateway_ips g
+            ), hop_legs AS MATERIALIZED (
+                -- Receiving-side observation: explicit security rejection,
+                -- reconciled terminal RCPT 550 / capture-gap metadata, and
+                -- earliest inbound timestamp for pre-mirror detection.
                 SELECT
                     h.chain_id,
                     h.server_ip AS node_ip,
-                    MIN(h.hop_index * 2 + 1) AS action_order
+                    MIN(h.hop_index * 2 + 1) AS action_order,
+                    FALSE AS has_outbound_leg,
+                    FALSE AS has_terminal_leg,
+                    BOOL_OR(h.smtp_security_rejection_metadata_ready AND h.smtp_security_rejected) AS has_explicit_reject,
+                    BOOL_OR(h.terminal_rcpt_rejected) AS has_terminal_rcpt_rejected,
+                    BOOL_OR(h.outbound_capture_incomplete) AS has_outbound_capture_incomplete,
+                    MIN(vigilyx_text_timestamptz(h.observed_at)) AS first_inbound_at
                 FROM settled_chains c
                 INNER JOIN email_delivery_hops h ON h.chain_id = c.chain_id
                 WHERE vigilyx_text_timestamptz(h.observed_at) <= NOW()
                   AND h.server_ip IN (SELECT node_ip FROM gateway_ips)
                 GROUP BY h.chain_id, h.server_ip
 
-                UNION
+                UNION ALL
 
                 -- Sending-side observation: the outbound SMTP connection is
                 -- direct, one-hop proof that the client gateway passed mail.
                 SELECT
                     h.chain_id,
                     h.client_ip AS node_ip,
-                    MIN(h.hop_index * 2) AS action_order
+                    MIN(h.hop_index * 2) AS action_order,
+                    TRUE AS has_outbound_leg,
+                    BOOL_OR(h.server_ip = ANY($1)) AS has_terminal_leg,
+                    FALSE AS has_explicit_reject,
+                    FALSE AS has_terminal_rcpt_rejected,
+                    FALSE AS has_outbound_capture_incomplete,
+                    NULL::timestamptz AS first_inbound_at
                 FROM settled_chains c
                 INNER JOIN email_delivery_hops h ON h.chain_id = c.chain_id
                 WHERE vigilyx_text_timestamptz(h.observed_at) <= NOW()
@@ -783,44 +923,36 @@ impl VigilDb {
                 GROUP BY h.chain_id, h.client_ip
             ), node_actions AS MATERIALIZED (
                 SELECT
-                    k.chain_id,
-                    k.node_ip AS server_ip,
-                    MIN(k.action_order) AS action_order,
+                    l.chain_id,
+                    l.node_ip AS server_ip,
+                    MIN(l.action_order) AS action_order,
                     c.first_threat_level,
-                    EXISTS (
-                        SELECT 1
-                        FROM email_delivery_hops pass_hop
-                        WHERE pass_hop.chain_id = k.chain_id
-                          AND pass_hop.client_ip = k.node_ip
-                          AND pass_hop.server_ip <> k.node_ip
-                          AND vigilyx_text_timestamptz(pass_hop.observed_at) <= NOW()
+                    (
+                        BOOL_OR(l.has_outbound_leg)
+                        OR BOOL_OR(l.has_terminal_rcpt_rejected)
                     ) AS gateway_passed,
-                    EXISTS (
-                        SELECT 1
-                        FROM email_delivery_hops terminal_hop
-                        WHERE terminal_hop.chain_id = k.chain_id
-                          AND terminal_hop.client_ip = k.node_ip
-                          AND terminal_hop.server_ip = ANY($1)
-                          AND vigilyx_text_timestamptz(terminal_hop.observed_at) <= NOW()
-                    ) AS terminal_delivered,
-                    EXISTS (
-                        SELECT 1
-                        FROM email_delivery_hops blocked_hop
-                        WHERE blocked_hop.chain_id = k.chain_id
-                          AND blocked_hop.server_ip = k.node_ip
-                          AND vigilyx_text_timestamptz(blocked_hop.observed_at) <= NOW()
-                          AND blocked_hop.smtp_security_rejection_metadata_ready
-                          AND blocked_hop.smtp_security_rejected
-                    ) AS vendor_blocked_explicit
-                FROM node_keys k
-                INNER JOIN settled_chains c ON c.chain_id = k.chain_id
-                GROUP BY k.chain_id, k.node_ip, c.first_threat_level
+                    BOOL_OR(l.has_terminal_leg) AS terminal_delivered,
+                    BOOL_OR(l.has_explicit_reject) AS vendor_blocked_explicit,
+                    BOOL_OR(l.has_outbound_capture_incomplete) AS outbound_capture_incomplete,
+                    COALESCE(
+                        MIN(l.first_inbound_at) < (b.first_outbound_at - INTERVAL '15 minutes'),
+                        FALSE
+                    ) AS pre_outbound_mirror
+                FROM hop_legs l
+                INNER JOIN settled_chains c ON c.chain_id = l.chain_id
+                LEFT JOIN node_outbound_baseline b ON b.node_ip = l.node_ip
+                GROUP BY l.chain_id, l.node_ip, c.first_threat_level, b.first_outbound_at
             ), classified_actions AS (
                 SELECT
                     node_actions.*,
                     (
                         vendor_blocked_explicit
-                        OR (cardinality($1) > 0 AND NOT gateway_passed)
+                        OR (
+                            cardinality($1) > 0
+                            AND NOT gateway_passed
+                            AND NOT pre_outbound_mirror
+                            AND NOT outbound_capture_incomplete
+                        )
                     ) AS vendor_blocked
                 FROM node_actions
             ), node_rollup AS (
@@ -879,6 +1011,7 @@ impl VigilDb {
             "#,
         )
         .bind(&terminal_mail_servers)
+        .bind(lookback_secs)
         .fetch_all(&mut *snapshot)
         .await?;
 
@@ -911,7 +1044,7 @@ impl VigilDb {
                 .collect(),
             terminal_mail_servers,
             delivery_stats_as_of,
-            delivery_stats_scope: "all_history".to_string(),
+            delivery_stats_scope: window.as_str().to_string(),
         })
     }
 
@@ -938,8 +1071,23 @@ impl VigilDb {
         &self,
         terminal_mail_servers: Vec<String>,
     ) -> Result<vigilyx_core::security::SecurityStats> {
-        self.compute_security_stats_with_terminal_mail_servers_and_hook(
+        self.compute_security_stats_with_terminal_mail_servers_window_and_hook(
             terminal_mail_servers,
+            crate::security::delivery::DeliveryStatsWindow::AllHistory,
+            || async { Ok(()) },
+        )
+        .await
+    }
+
+    #[cfg(feature = "infra-tests")]
+    pub async fn get_security_stats_with_terminal_mail_servers_and_window_for_test(
+        &self,
+        terminal_mail_servers: Vec<String>,
+        window: crate::security::delivery::DeliveryStatsWindow,
+    ) -> Result<vigilyx_core::security::SecurityStats> {
+        self.compute_security_stats_with_terminal_mail_servers_window_and_hook(
+            terminal_mail_servers,
+            window,
             || async { Ok(()) },
         )
         .await
@@ -1160,6 +1308,62 @@ struct ModuleResultRow {
     engine_id: Option<String>,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct SemanticModelEventRow {
+    session_id: String,
+    analyzed_at: String,
+    details: Option<String>,
+    subject: Option<String>,
+    mail_from: Option<String>,
+}
+
+impl SemanticModelEventRow {
+    fn into_event(self) -> Option<SemanticModelEvent> {
+        let details = serde_json::from_str::<serde_json::Value>(self.details.as_deref()?).ok()?;
+        let model = details.get("semantic_intent_model")?.as_object()?;
+        let status = model.get("status")?.as_str()?.to_string();
+        let analyzed_at = parse_db_datetime(&self.analyzed_at)
+            .map(|value| value.to_rfc3339())
+            .unwrap_or(self.analyzed_at);
+
+        Some(SemanticModelEvent {
+            session_id: self.session_id,
+            analyzed_at,
+            subject: self.subject,
+            mail_from: self.mail_from,
+            status,
+            mode: model
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            model_version: model
+                .get("model_version")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            score: model.get("score").and_then(serde_json::Value::as_f64),
+            threshold: model.get("threshold").and_then(serde_json::Value::as_f64),
+            dev_threshold: model
+                .get("dev_threshold")
+                .and_then(serde_json::Value::as_f64),
+            flagged: model.get("flagged").and_then(serde_json::Value::as_bool),
+            inference_ms: model
+                .get("inference_ms")
+                .and_then(serde_json::Value::as_u64),
+            round_trip_ms: model
+                .get("round_trip_ms")
+                .and_then(serde_json::Value::as_u64),
+            input_truncated: model
+                .get("input_truncated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            reason: model
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        })
+    }
+}
+
 impl ModuleResultRow {
     fn into_module_result(self) -> Result<ModuleResult> {
         let bpa = match (self.bpa_b, self.bpa_d, self.bpa_u) {
@@ -1321,13 +1525,13 @@ mod tests {
         // (session_id, module_id) unique index and update in place — including
         // verdict_id, so the row always points at the newest verdict.
         assert!(
-            MODULE_RESULT_UPSERT_CLAUSE.contains("ON CONFLICT (session_id, module_id) DO UPDATE")
+            UPSERT_MODULE_RESULTS_SQL.contains("ON CONFLICT (session_id, module_id) DO UPDATE")
         );
-        assert!(MODULE_RESULT_UPSERT_CLAUSE.contains("verdict_id = EXCLUDED.verdict_id"));
-        assert!(MODULE_RESULT_UPSERT_CLAUSE.contains("threat_level = EXCLUDED.threat_level"));
+        assert!(UPSERT_MODULE_RESULTS_SQL.contains("verdict_id = EXCLUDED.verdict_id"));
+        assert!(UPSERT_MODULE_RESULTS_SQL.contains("threat_level = EXCLUDED.threat_level"));
         // A bare DELETE+INSERT rewrite must not come back: it reopens the
         // cross-analysis visibility window this UPSERT closes.
-        assert!(!MODULE_RESULT_UPSERT_CLAUSE.contains("DELETE"));
+        assert!(!UPSERT_MODULE_RESULTS_SQL.contains("DELETE"));
     }
 
     #[test]
@@ -1381,5 +1585,45 @@ mod tests {
         assert_eq!(counts.get("high"), Some(&1));
         assert!(!counts.contains_key("medium"));
         assert!(!counts.contains_key("critical"));
+    }
+
+    #[test]
+    fn semantic_model_event_parser_keeps_diagnostics_and_drops_invalid_payloads() {
+        let row = SemanticModelEventRow {
+            session_id: "session-1".to_string(),
+            analyzed_at: "2026-11-20T12:00:00Z".to_string(),
+            details: Some(
+                serde_json::json!({
+                    "semantic_intent_model": {
+                        "status": "ok",
+                        "mode": "shadow",
+                        "model_version": "intent-v3",
+                        "score": 0.58,
+                        "threshold": 0.61,
+                        "flagged": false,
+                        "round_trip_ms": 312,
+                        "input_truncated": false
+                    }
+                })
+                .to_string(),
+            ),
+            subject: Some("测试邮件".to_string()),
+            mail_from: Some("sender@example.com".to_string()),
+        };
+        let event = row.into_event().expect("valid model outcome");
+        assert_eq!(event.model_version.as_deref(), Some("intent-v3"));
+        assert_eq!(event.mode.as_deref(), Some("shadow"));
+        assert_eq!(event.score, Some(0.58));
+        assert_eq!(event.round_trip_ms, Some(312));
+        assert!(!event.input_truncated);
+
+        let missing = SemanticModelEventRow {
+            session_id: "session-2".to_string(),
+            analyzed_at: "2026-11-20T12:00:00Z".to_string(),
+            details: Some(r#"{"score":0.2}"#.to_string()),
+            subject: None,
+            mail_from: None,
+        };
+        assert!(missing.into_event().is_none());
     }
 }

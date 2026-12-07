@@ -374,6 +374,87 @@ before `vigilyx-mta` starts. To use different host paths, set
 `MTA_TLS_CERT_SOURCE` and `MTA_TLS_KEY_SOURCE` in `.env`. Replace the source
 files and recreate `mta-cert-install` plus `mta` when renewing the certificate.
 
+For a downstream SMTP server signed by an enterprise CA, set
+`MTA_RELAY_CA_PEM` in the Compose `.env` to its public CA certificate in PEM
+format. Wrap the complete multiline value in single quotes. During CA rotation
+the value may contain both public CA certificates. Recreate the `mta` and
+`vigilyx` (API) services after updating it so normal forwarding and quarantine release
+use the same trust anchors. These anchors supplement the system roots for SMTP
+relay connections. Verification uses the configured relay hostname or IP
+address, which must appear in the server certificate's subject alternative
+names. Keep `MTA_DOWNSTREAM_STARTTLS` and, when used, `MTA_OUTBOUND_STARTTLS`
+enabled.
+
+Before forwarding, the MTA waits for the full configured detector graph and
+stores the verdict and module results. A failed or timed-out required check
+returns SMTP `451`. Content with incomplete coverage is held in quarantine.
+Set `MTA_INLINE_TIMEOUT_SECS` to fit the enabled integrations. Quarantine
+release requires a fresh complete inspection of the stored EML and applies
+the current outbound DLP policy.
+
+The SMTP and SMTPS listeners use the same inspection policy. The MTA uses
+rustls for STARTTLS and for implicit TLS on port 465. The listener certificate
+protects that connection. S/MIME encryption protects the message itself.
+When only the recipient can decrypt it, the proxy records limited inspection
+coverage and quarantines the original encrypted EML. For S/MIME signed mail,
+supported clear or encapsulated MIME content is inspected and the original
+signed bytes are preserved on relay.
+
+When a downstream server permanently refuses some recipients while others
+are accepted or temporarily refused, the MTA holds the entire envelope before
+sending DATA. It returns `250` only after saving the EML with the original
+recipients and their downstream reply codes. These items retain delivery
+custody across ordinary expiry and cannot be deleted from Quarantine. The
+recipient hold filter shows the latest reply codes in envelope order. Correct
+the downstream routing or recipient directory, then release the item to
+rescan and retry the envelope.
+A temporary refusal with no permanent refusal leaves the upstream sender
+responsible for retrying.
+
+If a live delivery or a quarantine release loses its final downstream
+acknowledgement, a saved item stays
+in `release_uncertain` across restarts and ordinary retention cleanup. In
+Quarantine, record the downstream operator's confirmation and its reference.
+Confirming receipt closes the item. Confirming non-delivery returns it to
+quarantine. A message for which the live MTA took delivery custody remains
+protected until delivered. Other quarantined messages receive a fresh
+retention period. A subsequent release requires a new scan and a separate
+operator action. Routine retention preserves the associated session, verdict,
+and module results while delivery custody is outstanding. The database
+settings page also preserves these records, pending SMTP audits and active
+release claims when clearing session or verdict history. Its response reports
+the number of sessions, verdicts and quarantine items actually removed.
+Full database cleanup and factory reset erase operational mail data.
+
+The MTA reserves durable audit space before delivery and replays recorded
+outcomes into PostgreSQL after a write failure or restart. Each running MTA
+needs its own persistent, writable `MTA_AUDIT_OUTBOX_PATH`. Compose stores the
+default journal at `/app/data/mta-final-audit.sqlite3` on the existing data
+volume. Keep that journal with the same instance, database and configuration
+encryption key across restarts. Inspection and incident details in the
+journal are encrypted. Operational fields include session ID, disposition,
+time and quarantine ID. The journal stores no email bodies or attachments.
+`MTA_AUDIT_OUTBOX_CAPACITY` defaults to 4096
+entries and accepts 1–4096. When all entries are occupied, new submissions
+receive SMTP `451` before delivery. Recovery updates the audit only. If a
+process stops before recording a downstream acknowledgement, verify the
+session against downstream records. The same check applies to pending reviews
+from versions predating the journal.
+
+`ENGINE_INLINE_WORKERS` defaults to 4 and accepts 1–64. The MTA admits up
+to twice that many messages for security analysis, including active workers.
+At capacity it returns SMTP `451` so the sender can retry. The shared
+`MTA_MESSAGE_MEMORY_BUDGET_MB` covers receive buffers and reserves workspace
+through inspection and delivery. The advertised SMTP SIZE also accounts for
+this budget.
+
+On SIGTERM or SIGINT, the MTA closes both listening sockets and replies
+`421` to idle sessions. Transactions that have already started have up to
+90 seconds to complete inspection, delivery and the SMTP reply. If this
+deadline expires, the process exits with an error. Check downstream records
+before retrying a message whose final acknowledgement is unknown. Compose
+allows the MTA 105 seconds to stop.
+
 ### 4.3 Persistent Volumes
 
 Docker Compose creates the named volumes automatically on first `up -d`.

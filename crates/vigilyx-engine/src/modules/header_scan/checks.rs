@@ -878,6 +878,53 @@ pub(super) struct ImpersonationHit {
     pub(super) sender_domain: String,
 }
 
+/// Generic internal-domain affix/delimiter/nesting impersonation check.
+///
+/// Matches spoofs constructed dynamically from any recognized internal domain
+/// (without hardcoding customer names):
+/// - Appended TLD or nested host: `<internal>.vpn`, `<internal>.web`, `mail.<internal>.evil.net`
+/// - Appended delimiter/suffix: `<internal>_`, `<internal>_mail`, `<internal>-web.com`
+/// - Combo-squatted base label (for specific internal bases >= 6 chars): `<base>-vpn.com`, `mail-<base>.net`
+fn matches_internal_affix_spoof(
+    sender_lower: &str,
+    sender_base: &str,
+    internal_lower: &str,
+    int_base: &str,
+) -> bool {
+    if internal_lower.len() < 4 || sender_lower == internal_lower {
+        return false;
+    }
+    if sender_lower.ends_with(&format!(".{internal_lower}")) {
+        return false;
+    }
+
+    let appended_label = sender_lower.starts_with(&format!("{internal_lower}."))
+        || sender_lower.contains(&format!(".{internal_lower}."));
+    let appended_delimiter = sender_lower.starts_with(&format!("{internal_lower}_"))
+        || sender_lower.starts_with(&format!("{internal_lower}-"))
+        || sender_lower.contains(&format!(".{internal_lower}_"))
+        || sender_lower.contains(&format!(".{internal_lower}-"));
+    if appended_label || appended_delimiter {
+        return true;
+    }
+
+    // Combo-squatting around a specific internal base label (len >= 6 avoids
+    // short generic words like `mail`/`bank`/`corp`).
+    if int_base.len() >= 6 && !int_base.contains('.') {
+        let sender_label = sender_base.rsplit('.').next().unwrap_or(sender_base);
+        if sender_label != int_base
+            && (sender_label.starts_with(&format!("{int_base}-"))
+                || sender_label.starts_with(&format!("{int_base}_"))
+                || sender_label.ends_with(&format!("-{int_base}"))
+                || sender_label.ends_with(&format!("_{int_base}")))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Fast impersonation check: compare `sender_domain` against every known
 /// internal domain using only O(n) algorithms (homoglyph normalization and
 /// string equality).
@@ -888,13 +935,28 @@ fn check_impersonation_quick(
     internal_domains: &HashSet<String>,
 ) -> Option<ImpersonationHit> {
     let sender_lower = decode_idna_domain(sender_domain);
-    if internal_domains
-        .iter()
-        .any(|internal| decode_idna_domain(internal) == sender_lower)
-    {
+    if internal_domains.iter().any(|internal| {
+        let internal_lower = decode_idna_domain(internal);
+        sender_lower == internal_lower || sender_lower.ends_with(&format!(".{internal_lower}"))
+    }) {
         return None;
     }
     let (sender_base, sender_tld) = split_domain_parts(&sender_lower);
+
+    // 0. Generic internal-domain affix/delimiter/nesting spoof (runs before
+    //    short-base skip so malformed suffixes like `<internal>_` always hit).
+    for internal in internal_domains {
+        let internal_lower = decode_idna_domain(internal);
+        let (int_base, _int_tld) = split_domain_parts(&internal_lower);
+        if matches_internal_affix_spoof(&sender_lower, &sender_base, &internal_lower, &int_base) {
+            return Some(ImpersonationHit {
+                similarity_type: "affix_spoof",
+                score: 0.78,
+                target_domain: internal.clone(),
+                sender_domain: sender_lower.clone(),
+            });
+        }
+    }
 
     // Skip very short base names — too many false positives
     if sender_base.len() < 3 {
@@ -1087,30 +1149,44 @@ pub(super) fn check_domain_impersonation(
     categories: &mut Vec<String>,
     evidence: &mut Vec<Evidence>,
 ) -> Option<ImpersonationHit> {
-    // Extract sender domain from MAIL FROM
-    let sender_domain = ctx.session.mail_from.as_deref().and_then(extract_domain)?;
-
-    // Skip if sender IS an internal domain (legitimate traffic)
-    if ctx.is_internal_domain(&sender_domain) {
-        return None;
+    // Check both envelope MAIL FROM and visible From header domains so spoofs
+    // targeting either identity are caught generically against ctx.internal_domains.
+    let mut candidates: Vec<(&'static str, String)> = Vec::new();
+    if let Some(mail_from_domain) = ctx.session.mail_from.as_deref().and_then(extract_domain) {
+        candidates.push(("headers:MAIL_FROM", mail_from_domain));
+    }
+    for (name, value) in &ctx.session.content.headers {
+        if name.eq_ignore_ascii_case("from")
+            && let Some(from_domain) = extract_domain(value)
+            && !candidates.iter().any(|(_, seen)| seen == &from_domain)
+        {
+            candidates.push(("headers:From", from_domain));
+        }
     }
 
-    if let Some(hit) = check_impersonation_quick(&sender_domain, &ctx.internal_domains) {
-        let category = format!("domain_impersonation_{}", hit.similarity_type);
-        *total_score += hit.score;
-        categories.push(category.clone());
-        evidence.push(Evidence {
-            description: format!(
-                "Sender domain '{}' impersonates internal domain '{}' via {} (score {:.2})",
-                hit.sender_domain, hit.target_domain, hit.similarity_type, hit.score
-            ),
-            location: Some("headers:MAIL_FROM".to_string()),
-            snippet: Some(format!(
-                "sender={} target={} type={}",
-                hit.sender_domain, hit.target_domain, hit.similarity_type
-            )),
-        });
-        return Some(hit);
+    for (location, sender_domain) in candidates {
+        // Skip if sender IS an internal domain (legitimate traffic)
+        if ctx.is_internal_domain(&sender_domain) {
+            continue;
+        }
+
+        if let Some(hit) = check_impersonation_quick(&sender_domain, &ctx.internal_domains) {
+            let category = format!("domain_impersonation_{}", hit.similarity_type);
+            *total_score += hit.score;
+            categories.push(category.clone());
+            evidence.push(Evidence {
+                description: format!(
+                    "Sender domain '{}' impersonates internal domain '{}' via {} (score {:.2})",
+                    hit.sender_domain, hit.target_domain, hit.similarity_type, hit.score
+                ),
+                location: Some(location.to_string()),
+                snippet: Some(format!(
+                    "sender={} target={} type={}",
+                    hit.sender_domain, hit.target_domain, hit.similarity_type
+                )),
+            });
+            return Some(hit);
+        }
     }
     None
 }
@@ -2087,5 +2163,65 @@ mod tests {
             "forged deep arc=pass must not suppress direct_send_abuse, cats={:?}",
             cats
         );
+    }
+
+    #[test]
+    fn test_internal_affix_spoof_generic_matches_suffix_delimiter_and_combos() {
+        let internals: HashSet<String> = HashSet::from(["acmebank.example".to_string()]);
+        for spoof in [
+            "acmebank.example.vpn",
+            "acmebank.example.web",
+            "acmebank.example.it",
+            "mail.acmebank.example.vpn",
+            "acmebank.example_",
+            "acmebank.example_mail",
+            "acmebank.example-web.test",
+            "acmebank-vpn.example",
+            "mail-acmebank.example",
+        ] {
+            let hit = check_impersonation_quick(spoof, &internals)
+                .unwrap_or_else(|| panic!("expected affix_spoof hit for {spoof}"));
+            assert_eq!(hit.similarity_type, "affix_spoof", "domain={spoof}");
+            assert!(hit.score >= 0.70, "domain={spoof}, score={}", hit.score);
+        }
+
+        // Legitimate exact domain, real subdomains, and unrelated domains must not hit.
+        for benign in [
+            "acmebank.example",
+            "mail.acmebank.example",
+            "sub.dept.acmebank.example",
+            "partner.example",
+            "otherbank.example",
+        ] {
+            assert!(
+                check_impersonation_quick(benign, &internals).is_none(),
+                "unexpected impersonation hit for benign domain {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_domain_impersonation_catches_from_header_trailing_underscore() {
+        let mut ctx = ds_ctx(
+            "acmebank.example",
+            vec![("From", "IT Support <it@acmebank.example_>")],
+        );
+        std::sync::Arc::make_mut(&mut ctx.internal_domains).insert("acmebank.example".to_string());
+        std::sync::Arc::make_mut(&mut ctx.session).mail_from =
+            Some("bounce@relay.example".to_string());
+        let mut score = 0.0;
+        let mut cats = vec![];
+        let mut ev = vec![];
+
+        let hit = check_domain_impersonation(&ctx, &mut score, &mut cats, &mut ev);
+        assert!(
+            hit.is_some(),
+            "From header trailing underscore spoof must hit"
+        );
+        assert!(
+            cats.iter().any(|c| c == "domain_impersonation_affix_spoof"),
+            "expected domain_impersonation_affix_spoof, got {cats:?}"
+        );
+        assert!(score >= 0.70);
     }
 }

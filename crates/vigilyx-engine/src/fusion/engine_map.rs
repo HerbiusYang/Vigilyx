@@ -117,7 +117,7 @@ pub fn module_to_engine(module_id: &str) -> Option<EngineId> {
     // Static dispatch via match - zero allocation, branch-predicted
     match module_id {
         // Engine A: Sender Reputation
-        "domain_verify" => Some(EngineId::A),
+        "domain_verify" | "domain_impersonation" => Some(EngineId::A),
 
         // Engine B: Content and attachment analysis
         "content_scan"
@@ -132,8 +132,7 @@ pub fn module_to_engine(module_id: &str) -> Option<EngineId> {
         | "sandbox_scan"
         | "yara_scan"
         | "rmm_detect"
-        | "prompt_injection_scan"
-        | "toad_detect" => Some(EngineId::B),
+        | "prompt_injection_scan" => Some(EngineId::B),
 
         // Engine C: Behavior Baseline
         "anomaly_detect" => Some(EngineId::C),
@@ -221,6 +220,7 @@ mod tests {
         assert_eq!(module_to_engine("link_scan"), Some(EngineId::D));
         assert_eq!(module_to_engine("header_scan"), Some(EngineId::E));
         assert_eq!(module_to_engine("domain_verify"), Some(EngineId::A));
+        assert_eq!(module_to_engine("domain_impersonation"), Some(EngineId::A));
         assert_eq!(module_to_engine("verdict"), None);
         assert_eq!(module_to_engine("unknown_module"), None);
     }
@@ -244,11 +244,6 @@ mod tests {
     #[test]
     fn test_prompt_injection_maps_to_engine_b() {
         assert_eq!(module_to_engine("prompt_injection_scan"), Some(EngineId::B));
-    }
-
-    #[test]
-    fn test_toad_detect_maps_to_engine_b() {
-        assert_eq!(module_to_engine("toad_detect"), Some(EngineId::B));
     }
 
     #[test]

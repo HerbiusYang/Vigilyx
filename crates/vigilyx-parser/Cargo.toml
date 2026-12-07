@@ -9,6 +9,7 @@ description = "Vigilyx 邮件协议解析库 (SMTP/MIME)"
 
 [dependencies]
 vigilyx-core = { path = "../vigilyx-core" }
+asn1-rs = "0.7.2"
 
 # Zero-copy byte buffers
 bytes = "1.12.1"

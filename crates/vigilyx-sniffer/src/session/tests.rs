@@ -8,6 +8,15 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use vigilyx_core::{Direction, EmailSession, Protocol, SessionStatus};
 
+#[path = "smtp_transactions_tests.rs"]
+mod smtp_transactions_tests;
+
+#[path = "mail_retrieval_tests.rs"]
+mod mail_retrieval_tests;
+
+#[path = "tcp_generation_tests.rs"]
+mod tcp_generation_tests;
+
 fn smtp_packet(
     direction: Direction,
     client_port: u16,
@@ -685,6 +694,99 @@ fn late_prepended_data_replays_previously_processed_body() {
             .unwrap_or("")
             .contains("hello from prepended DATA")
     );
+}
+
+#[test]
+fn spanning_retransmit_recovers_mail_headers_and_body_once() {
+    // Mirroring began during an ordinary DATA transaction. The first captured
+    // client segment was a few body bytes; a larger retransmit covers the mail.
+    let manager = ShardedSessionManager::new();
+    let ready = smtp_packet(
+        Direction::Inbound,
+        35019,
+        25,
+        100,
+        0x18,
+        b"354 Go ahead\r\n",
+    );
+    const WIRE: &[u8] = b"From: sender@example.com\r\nSubject: Overlap\r\nMessage-ID: <overlap@example.com>\r\n\r\nOne ordinary message\r\n.\r\n";
+    let offset = WIRE.len() - b"One ordinary message\r\n.\r\n".len();
+    let middle = smtp_packet(
+        Direction::Outbound,
+        35019,
+        25,
+        200 + offset as u32,
+        0x18,
+        &WIRE[offset..offset + 3],
+    );
+    let covering = smtp_packet(Direction::Outbound, 35019, 25, 200, 0x18, WIRE);
+    for packet in [&ready, &middle, &covering, &covering] {
+        manager.process_packet(packet, None, Instant::now());
+    }
+    let sessions = manager.take_dirty_sessions();
+    assert_eq!(sessions.len(), 1);
+    let mail = &sessions[0];
+    assert_eq!(mail.email_count, 1);
+    assert!(mail.content.is_complete);
+    assert_eq!(mail.subject.as_deref(), Some("Overlap"));
+    assert_eq!(mail.message_id.as_deref(), Some("<overlap@example.com>"));
+    assert_eq!(
+        mail.content.body_text.as_deref(),
+        Some("One ordinary message")
+    );
+}
+
+#[test]
+fn disconnected_prefix_requires_the_missing_bytes_for_a_complete_email() {
+    const FROM: &[u8] = b"From: sender@example.com\r\n";
+    const BRIDGE: &[u8] = b"To: reader@example.com\r\n";
+    const BODY: &[u8] = b"Subject: Report\r\nMessage-ID: <report@example.com>\r\n\r\nMeeting notes";
+    for repair in [false, true] {
+        let manager = ShardedSessionManager::new();
+        let ready = smtp_packet(
+            Direction::Inbound,
+            35019,
+            25,
+            100,
+            0x18,
+            b"354 Go ahead\r\n",
+        );
+        manager.process_packet(&ready, None, Instant::now());
+        let send = |offset: usize, bytes| {
+            let packet = smtp_packet(
+                Direction::Outbound,
+                35019,
+                25,
+                200 + offset as u32,
+                0x18,
+                bytes,
+            );
+            manager.process_packet(&packet, None, Instant::now());
+        };
+        let body_start = FROM.len() + BRIDGE.len();
+        send(body_start, BODY);
+        send(0, FROM);
+        send(body_start + BODY.len(), b"\r\n.\r\n");
+        if repair {
+            send(FROM.len(), BRIDGE);
+        } else {
+            for direction in [Direction::Outbound, Direction::Inbound] {
+                let fin = smtp_packet(direction, 35019, 25, 500, 0x11, b"");
+                manager.process_packet(&fin, None, Instant::now());
+            }
+        }
+        let sessions = manager.take_dirty_sessions();
+        assert_eq!(sessions.len(), 1);
+        let mail = &sessions[0];
+        assert_eq!(mail.email_count, 1);
+        assert_eq!(mail.subject.as_deref(), Some("Report"));
+        assert_eq!(mail.content.body_text.as_deref(), Some("Meeting notes"));
+        assert_eq!(mail.content.is_complete, repair);
+        if repair {
+            assert_eq!(mail.content.get_header("From"), Some("sender@example.com"));
+            assert_eq!(mail.content.get_header("To"), Some("reader@example.com"));
+        }
+    }
 }
 
 #[test]

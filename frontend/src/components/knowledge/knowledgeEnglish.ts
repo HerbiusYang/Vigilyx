@@ -3,7 +3,7 @@ interface EnglishTopicSection {
   plainText: string
 }
 
-export interface EnglishTopicContent {
+interface EnglishTopicContent {
   titleEn: string
   subtitleEn: string
   leadEn: string
@@ -196,11 +196,11 @@ export const englishTopics = {
       },
       {
         heading: 'Default pipeline and extension modules',
-        plainText: 'The compiled default configuration contains 29 entries: content_scan, html_scan, html_pixel_art, attach_scan, attach_content, attach_qr_scan, attach_hash, mime_scan, header_scan, link_scan, link_reputation, link_content, landing_page_scan, url_sandbox_scan, process_sandbox_scan, anomaly_detect, aitm_detect, rmm_detect, prompt_injection_scan, toad_detect, semantic_scan, domain_verify, identity_anomaly, transaction_correlation, av_eml_scan, av_attach_scan, sandbox_scan, yara_scan, and verdict. QR, landing-page, AITM, and sandbox modules are already present in the default configuration. Module conditions, external services, and explicit opt-ins govern whether some modules execute; configured entries do not imply that every message runs every module. verdict is the final aggregation stage, not an independent detector.',
+        plainText: 'The compiled default configuration contains 28 entries: content_scan, html_scan, html_pixel_art, attach_scan, attach_content, attach_qr_scan, attach_hash, mime_scan, header_scan, link_scan, link_reputation, link_content, landing_page_scan, url_sandbox_scan, process_sandbox_scan, anomaly_detect, aitm_detect, rmm_detect, prompt_injection_scan, semantic_scan, domain_verify, identity_anomaly, transaction_correlation, av_eml_scan, av_attach_scan, sandbox_scan, yara_scan, and verdict. QR, landing-page, AITM, and sandbox modules are already present in the default configuration. Module conditions, external services, and explicit opt-ins govern whether some modules execute; configured entries do not imply that every message runs every module. verdict is the final aggregation stage, not an independent detector.',
       },
       {
         heading: 'Pipeline orchestrator: event-driven DAG scheduling',
-        plainText: 'The full asynchronous pipeline builds a DAG from module metadata depends_on edges and configured ConditionConfig dependencies, then uses topological sorting to reject cycles. Runtime scheduling is event-driven: all root nodes start concurrently, and a successor starts as soon as its dependencies complete. A condition’s depends_module creates the dependency edge and selects the result checked by min_threat_level; a node is skipped and marks inspection incomplete if a hard dependency was disabled and produced no result. In MTA inline mode, a detector that depends on a deferred module is also skipped and marks inspection incomplete; the final verdict node waits only for dependencies selected into the inline pipeline. A blocking module failure or timeout, or an unavailable required dependency, returns a temporary failure (451 by default; with fail-open enabled, relay may still proceed subject to outbound DLP enforcement). For a dependency skip with no inline module still timed out, the engine returns the inline result to the MTA handler and then starts the full pipeline to persist diagnostics; those later results are for audit/UI and do not change the delivery action the handler chose from the inline result. A completed verdict marked with incomplete inspection coverage quarantines an otherwise acceptable Safe/Low result. An advisory link_reputation availability failure does not by itself block disposition. The API rejects duplicate or unknown enabled module IDs, dependency cycles, and min_threat_level without depends_module so concurrent completion order cannot change the decision. should_run and ConditionConfig can also skip modules that do not apply to the current message. Each running module has its own timeout, and failures or timeouts record a placeholder result and status. MTA inline verdict uses a separately bounded set of prioritized modules, not the full asynchronous pipeline.',
+        plainText: 'The engine builds a detection graph from module dependencies and configuration. Modules run concurrently once their prerequisites finish. The MTA waits for the configured graph and stores its verdict within the SMTP deadline. A missing, failed, or timed-out required result returns 451. Checks that do not apply may be skipped. Mail with incomplete coverage is held in quarantine.',
       },
       {
         heading: 'Source normalization and BPA triplets',
@@ -360,7 +360,7 @@ export const englishTopics = {
       },
       {
         heading: 'MTA proxy mode',
-        plainText: 'MTA proxy mode inserts Vigilyx directly into the SMTP relay path. A client or upstream MTA delivers mail to vigilyx-mta first; the proxy then completes the SMTP conversation, parses MIME, calls the inline security engine, and accepts, forwards, quarantines, or rejects the message based on the verdict. The mode supports TLS termination, inline timeout control, and fail-open or fail-closed policy, making it the foundation for realtime blocking.',
+        plainText: 'The MTA receives SMTP mail, parses MIME, and runs the embedded security engine. Once the verdict is stored, the proxy can relay, quarantine, or reject the message. An unavailable or timed-out required check defers delivery.',
       },
       {
         heading: 'How to choose',
@@ -396,7 +396,7 @@ export const englishTopics = {
     sectionsEn: [
       {
         heading: 'When mail enters quarantine',
-        plainText: 'In MTA proxy mode, the inline engine performs a fast verdict after DATA completes or BDAT LAST arrives. By default, Safe and Low messages with complete inspection proceed to the downstream relay; a completed verdict with incomplete coverage quarantines an otherwise acceptable result. A blocking module failure or timeout, or an unavailable required dependency, returns a temporary failure (451 by default); fail-open may attempt relay. Medium and High are written to the quarantine table while the sender receives success, and Critical is rejected. Outbound DLP scans messages for audit, but enforcement runs only when the delivery plan would relay the message, including fail-open relay: allow_and_alert continues relay, quarantine stores the message, and block rejects it. DLP enforcement does not change a threat verdict that already quarantines or rejects the message. That preserves realtime response while avoiding leakage of detection details back to the attacker and leaving room for analyst review.',
+        plainText: 'After DATA or BDAT LAST, the MTA runs the full configured detector graph. Safe and Low messages with complete coverage can be relayed. Incomplete coverage and Medium or High verdicts go to quarantine, with 250 returned after storage. Critical returns 550. A failed or timed-out required check returns 451. Outbound DLP can alert, quarantine, or block a relay candidate, and incomplete DLP coverage holds the message. Release requires a fresh complete check of the stored EML.',
       },
       {
         heading: 'What the quarantine stores',

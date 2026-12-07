@@ -625,6 +625,7 @@ fn same_vendor_console_download_is_not_an_action_lure() {
     );
 }
 
+#[test]
 fn institutional_announcement_page_is_not_an_action_lure() {
     let notice = "请非标2.0所有用户注意进行2027年工作日历维护。使用脚本“交易日历20WorkDateConfig”更新工作日。详情见 http://www.shcpe.com.cn/content/shcpe/news/announce.html?articleType=news-announce&articleId=1";
     let url = "http://www.shcpe.com.cn/content/shcpe/news/announce.html?articleType=news-announce&articleId=1";
@@ -2125,6 +2126,34 @@ fn subthreshold_content_observation_survives_without_changing_legacy_safe_fields
             .unwrap()
             > 0
     );
+}
+
+#[test]
+fn content_module_reports_exhausted_parser_budget_only_for_truncated_input() {
+    let module = seeded_content_module();
+    let mut ctx = make_ctx(Some("Monthly inventory"), None, vec![], None);
+    let mut old_record = serde_json::to_value(&ctx.session.content).unwrap();
+    old_record
+        .as_object_mut()
+        .unwrap()
+        .remove("decoded_body_truncated");
+    old_record["truncated"] = serde_json::json!(true);
+    Arc::make_mut(&mut ctx.session).content = serde_json::from_value(old_record).unwrap();
+    let small = analyze_with_runtime(&module, &ctx);
+    assert_ne!(small.details["reason"], "decoded_body_budget_exhausted");
+
+    let content = &mut Arc::make_mut(&mut ctx.session).content;
+    content.decoded_body_truncated = true;
+    let clipped = analyze_with_runtime(&module, &ctx);
+    assert_eq!(clipped.details["execution_status"], "incomplete");
+    assert_eq!(clipped.details["reason"], "decoded_body_budget_exhausted");
+    assert!(
+        clipped
+            .categories
+            .iter()
+            .any(|item| item == "scan_incomplete")
+    );
+    assert_eq!(clipped.bpa, Some(vigilyx_core::security::Bpa::vacuous()));
 }
 
 #[test]
@@ -5488,6 +5517,9 @@ fn scan_text_recovers_a_two_letter_css_hidden_separator_between_cjk_keyword_char
 fn compact_detection_view_keeps_three_letter_runs() {
     assert_eq!(compact_detection_view("账kq户"), "账户");
     assert_eq!(compact_detection_view("账kqx户"), "账kqx户");
+    assert_eq!(compact_detection_view("甲 a · b 乙 c 丙"), "甲乙丙");
+    assert_eq!(compact_detection_view("甲aé乙"), "甲aé乙");
+    assert_eq!(compact_detection_view("room 12, floor 3"), "room12floor3");
 }
 
 #[test]
@@ -6019,6 +6051,11 @@ fn scan_text_detects_keyword_in_middle_and_tail_of_oversized_body() {
     let mut categories = Vec::new();
     let score = scan_text(&body, &keywords, &[], &[], &mut evidence, &mut categories);
     let elapsed = started.elapsed();
+    assert!(
+        categories
+            .iter()
+            .any(|category| category == "scan_incomplete")
+    );
 
     assert!(
         categories.contains(&"phishing".to_string()),
@@ -6293,4 +6330,133 @@ fn ordinary_service_fee_notice_without_pressure_is_not_no_ioc_social_bec() {
             .contains(&"bec_external_compound".to_string()),
         "ordinary service-fee correspondence without pressure or an account handoff must not be BEC: {result:?}"
     );
+}
+
+#[test]
+fn test_same_domain_opaque_token_storage_quota_lure_is_account_security_phishing() {
+    let module = seeded_content_module();
+    let ctx = make_ctx_with_subject_and_body(
+        "账户存储空间不足：请尽快扩容处理",
+        Some(
+            "尊敬的用户：您的账户当前已用存储空间接近上限，可能导致部分邮件无法正常接收。我们为您提供 6GB 免费扩容，请点击下方按钮尽快处理。",
+        ),
+        None,
+        vec![EmailLink {
+            url: "https://www.quota-portal.example/?token=a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+                .to_string(),
+            text: Some("立即领取 6GB 免费空间".to_string()),
+            suspicious: false,
+        }],
+        Some("notice@quota-portal.example"),
+    );
+
+    let result = analyze_with_runtime(&module, &ctx);
+
+    assert!(
+        result
+            .categories
+            .contains(&"account_security_phishing".to_string()),
+        "same-domain ?token= storage quota lure must fire account_security_phishing: {result:?}"
+    );
+    assert!(result.threat_level >= ThreatLevel::Medium);
+}
+
+#[test]
+fn test_same_domain_opaque_token_security_verify_lure_is_account_security_phishing() {
+    let module = seeded_content_module();
+    let ctx = make_ctx_with_subject_and_body(
+        "安全验证结果将影响邮件处理",
+        Some(
+            "尊敬的用户：您的邮箱账户有一条待完成的安全核验任务，逾期未处理可能影响邮件正常收发，请立即处理。",
+        ),
+        None,
+        vec![EmailLink {
+            url: "https://www.verify-portal.example/?token=9f8e7d6c5b4a3210fedcba9876543210"
+                .to_string(),
+            text: Some("立即处理".to_string()),
+            suspicious: false,
+        }],
+        Some("mail@verify-portal.example"),
+    );
+
+    let result = analyze_with_runtime(&module, &ctx);
+
+    assert!(
+        result
+            .categories
+            .contains(&"account_security_phishing".to_string()),
+        "same-domain ?token= verification lure must fire account_security_phishing: {result:?}"
+    );
+    assert!(result.threat_level >= ThreatLevel::Medium);
+}
+
+#[test]
+fn test_same_domain_unsubscribe_token_link_does_not_trigger_account_security_phishing() {
+    let module = seeded_content_module();
+    let ctx = make_ctx_with_subject_and_body(
+        "每周行业资讯简报",
+        Some("感谢订阅我们的每周技术资讯，如需退订请点击下方链接。"),
+        None,
+        vec![EmailLink {
+            url: "https://www.newsletter.example/unsubscribe?token=a1b2c3d4e5f6g7h8i9j0k1l2"
+                .to_string(),
+            text: Some("退订邮件".to_string()),
+            suspicious: false,
+        }],
+        Some("news@newsletter.example"),
+    );
+
+    let result = analyze_with_runtime(&module, &ctx);
+
+    assert!(
+        !result
+            .categories
+            .contains(&"account_security_phishing".to_string()),
+        "benign newsletter unsubscribe token must not fire account_security_phishing: {result:?}"
+    );
+}
+
+#[test]
+fn test_clickfix_lure_does_not_false_positive_on_winrar_and_css_important() {
+    let module = seeded_content_module();
+    let html = r#"<div style="font-size:12px;padding:8px!important;border-radius:4px;">
+        <p>尊敬的用户：您申请的交易明细清单证明请见附件，请在电脑上下载查阅。</p>
+        <p>若解压失败的，建议使用7ZIP、WINRAR软件解压。此为系统邮件，请勿回复。</p>
+    </div>"#;
+    let ctx = make_ctx_with_subject_and_body(
+        "转发：交易明细清单",
+        Some("您申请的交易明细清单证明请见附件，若解压失败建议使用7ZIP、WINRAR软件解压。"),
+        Some(html),
+        vec![],
+        Some("user@qq.com"),
+    );
+
+    let result = analyze_with_runtime(&module, &ctx);
+
+    assert!(
+        !result.categories.contains(&"clickfix_lure".to_string()),
+        "benign WINRAR + CSS !important email must not trigger clickfix_lure: {result:?}"
+    );
+}
+
+#[test]
+fn test_clickfix_lure_still_detects_real_scripted_win_r_ctrl_v_payload() {
+    let module = seeded_content_module();
+    let html = r#"<div><p>To verify you are human, press Win+R, press Ctrl+V, and press Enter.</p>
+        <script>navigator.clipboard.writeText("powershell -enc SQBFAFgA");</script></div>"#;
+    let ctx = make_ctx_with_subject_and_body(
+        "Human verification required",
+        Some("To verify you are human, press Win+R, press Ctrl+V, and press Enter."),
+        Some(html),
+        vec![],
+        Some("verify@attacker.example"),
+    );
+
+    let result = analyze_with_runtime(&module, &ctx);
+
+    assert!(
+        result.categories.contains(&"clickfix_lure".to_string()),
+        "real ClickFix lure must still trigger clickfix_lure: {result:?}"
+    );
+    assert!(result.threat_level >= ThreatLevel::High);
 }

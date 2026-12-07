@@ -10,6 +10,104 @@ use vigilyx_core::{
 use crate::VigilDb;
 use crate::security::threat_scene::{BounceMetadata, extract_bounce_metadata};
 
+/// Extract normalized sender domain from an SMTP `mail_from` or header address,
+/// stripping angle brackets and RFC 5322 parenthesized comments (e.g.
+/// `MAILER-DAEMON@gateway.example (Mail Delivery System)` -> `gateway.example`)
+/// while preserving malformed trailing underscores (`bank.example_`) used in
+/// impersonation attempts.
+pub(crate) fn extract_session_sender_domain(mail_from: &str) -> Option<String> {
+    let trimmed = mail_from.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Prefer the slice inside `<...>` when angle brackets are present.
+    let addr = if let Some(start) = trimmed.rfind('<')
+        && let Some(end_rel) = trimmed[start + 1..].find('>')
+    {
+        &trimmed[start + 1..start + 1 + end_rel]
+    } else {
+        trimmed
+    };
+    let (_, raw_domain) = addr.rsplit_once('@')?;
+    // Stop at whitespace or RFC 5322 comment/address delimiters.
+    let domain_token = raw_domain
+        .trim_start()
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | ',' | ';' | '"' | '\'')
+        })
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain_token.is_empty() {
+        None
+    } else {
+        Some(domain_token)
+    }
+}
+
+// The sniffer can send an older Active snapshot after the final one. Keep the
+// terminal envelope and counters while allowing a late body/attachment to fill
+// an empty terminal record. The same merge applies to the single and batch paths.
+const SESSION_CONFLICT_SQL: &str = r#"
+ ON CONFLICT(id) DO UPDATE SET
+    started_at_ts = COALESCE(sessions.started_at_ts, excluded.started_at_ts),
+    (ended_at, ended_at_ts, status, packet_count, total_bytes, mail_from,
+     sender_domain, rcpt_to, subject, content, email_count, error_reason, message_id,
+     auth_info, source, bounce_metadata_ready, bounce_candidate, bounce_reported_alert,
+     transport_tls, bounce_target_addresses) = (
+        SELECT
+          CASE WHEN stale THEN sessions.ended_at ELSE excluded.ended_at END,
+          CASE WHEN stale THEN sessions.ended_at_ts ELSE excluded.ended_at_ts END,
+          CASE WHEN stale THEN sessions.status ELSE excluded.status END,
+          CASE WHEN stale THEN sessions.packet_count ELSE excluded.packet_count END,
+          CASE WHEN stale THEN sessions.total_bytes ELSE excluded.total_bytes END,
+          COALESCE(CASE WHEN stale THEN sessions.mail_from END, excluded.mail_from, sessions.mail_from),
+          COALESCE(CASE WHEN stale THEN sessions.sender_domain END, excluded.sender_domain, sessions.sender_domain),
+          CASE WHEN stale THEN sessions.rcpt_to ELSE excluded.rcpt_to END,
+          COALESCE(CASE WHEN stale THEN sessions.subject END, excluded.subject, sessions.subject),
+          CASE
+            WHEN stale AND (NOT excluded.list_has_content OR sessions.content_has_body
+              OR sessions.content_attachment_count > 0 OR sessions.content->>'body_text' IS NOT NULL
+              OR sessions.content->>'body_html' IS NOT NULL OR sessions.content #> '{attachments,0}' IS NOT NULL)
+              THEN sessions.content
+            WHEN sessions.content_has_body AND NOT excluded.content_has_body
+              THEN sessions.content
+            WHEN sessions.list_has_content AND NOT excluded.list_has_content AND NOT excluded.content_is_encrypted
+              THEN sessions.content
+            ELSE excluded.content
+          END,
+          CASE WHEN stale THEN sessions.email_count ELSE excluded.email_count END,
+          CASE WHEN stale THEN sessions.error_reason ELSE excluded.error_reason END,
+          COALESCE(CASE WHEN stale THEN sessions.message_id END, excluded.message_id, sessions.message_id),
+          COALESCE(CASE WHEN stale THEN sessions.auth_info END, excluded.auth_info, sessions.auth_info),
+          CASE WHEN excluded.source = 'import' AND lower(sessions.source) IN ('sniffer', 'mta_proxy', 'mta')
+               THEN sessions.source ELSE excluded.source END,
+          excluded.bounce_metadata_ready,
+          sessions.bounce_candidate OR excluded.bounce_candidate,
+          sessions.bounce_reported_alert OR excluded.bounce_reported_alert,
+          COALESCE(CASE WHEN stale THEN sessions.transport_tls END, excluded.transport_tls, sessions.transport_tls),
+          COALESCE(CASE WHEN stale THEN sessions.bounce_target_addresses END, excluded.bounce_target_addresses, sessions.bounce_target_addresses)
+        FROM (SELECT lower(sessions.source) = 'sniffer' AND excluded.source = 'sniffer'
+              AND sessions.status IN ('Completed', 'Timeout') AND excluded.status = 'Active' AS stale) freshness
+    )"#;
+
+const INSERT_SESSION_PREFIX: &str = "INSERT INTO sessions (
+    id, protocol, client_ip, client_port, server_ip, server_port,
+    started_at, ended_at, started_at_ts, ended_at_ts, status, packet_count, total_bytes,
+    mail_from, rcpt_to, subject, content, email_count, error_reason, message_id, auth_info,
+    sender_domain, source, bounce_metadata_ready, bounce_candidate,
+    bounce_reported_alert, bounce_target_addresses, transport_tls
+) VALUES ";
+
+static INSERT_SESSION_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{INSERT_SESSION_PREFIX}($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::timestamptz,
+            $11, $12, $13, $14, $15, $16, $17::text::jsonb, $18, $19, $20, $21, $22, $23,
+            $24, $25, $26, $27, $28){SESSION_CONFLICT_SQL}"
+    )
+});
+
 const SESSION_WITH_CONTENT_PREDICATE_TEMPLATE: &str = "(({prefix}content->>'is_encrypted') IS DISTINCT FROM 'true' \
       AND (({prefix}content->>'body_text') IS NOT NULL \
        OR ({prefix}content->>'body_html') IS NOT NULL \
@@ -132,6 +230,7 @@ struct SessionRow {
     auth_info: Option<String>,
     #[sqlx(default)]
     source: Option<String>,
+    transport_tls: Option<bool>,
 }
 
 /// Lightweight session row (for list queries - does not load large content field, only extracts summary)
@@ -161,6 +260,7 @@ struct SessionListRow {
     threat_type: Option<String>,
     #[sqlx(default)]
     source: Option<String>,
+    transport_tls: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -232,6 +332,10 @@ fn session_filter_query(
         params.push(s.to_string());
     }
 
+    // The encrypted filter describes unreadable captures. TLS terminates at
+    // the proxy, which can have a verdict on any listener port.
+    const OPAQUE_TLS_CAPTURE: &str = "(COALESCE(lower(s.source), 'sniffer') NOT IN ('mta_proxy','mta')
+        AND ((s.content->>'is_encrypted') IS NOT DISTINCT FROM 'true' OR s.server_port IN (465, 993, 995)))";
     match content_filter {
         Some("WITH_CONTENT") => {
             // Keep the original exact predicate for every row. The
@@ -239,20 +343,13 @@ fn session_filter_query(
             // directly, while metadata remains an output optimization
             // for rows written after the trigger was installed.
             conditions.push(session_with_content_predicate("s."));
+            conditions.push(format!("NOT {OPAQUE_TLS_CAPTURE}"));
         }
         Some("ENCRYPTED") => {
-            conditions.push(
-                "((s.content->>'is_encrypted') = 'true' \
-                 OR s.server_port IN (465, 993, 995))"
-                    .to_string(),
-            );
+            conditions.push(OPAQUE_TLS_CAPTURE.to_string());
         }
         Some("NON_ENCRYPTED") => {
-            conditions.push(
-                "((s.content->>'is_encrypted') IS DISTINCT FROM 'true' \
-                 AND s.server_port NOT IN (465, 993, 995))"
-                    .to_string(),
-            );
+            conditions.push(format!("NOT {OPAQUE_TLS_CAPTURE}"));
         }
         _ => {}
     }
@@ -446,6 +543,35 @@ impl SessionCountCache {
     }
 }
 
+/// PostgreSQL JSONB cannot store U+0000. Strip that character when it is
+/// encoded, so a literal backslash followed by "u0000" survives unchanged.
+fn encode_session_content(content: &EmailContent) -> Result<String> {
+    use serde::Serialize;
+    use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
+    use std::io::{self, Write};
+
+    struct PostgresJson;
+    impl Formatter for PostgresJson {
+        fn write_char_escape<W: ?Sized + Write>(
+            &mut self,
+            out: &mut W,
+            escape: CharEscape,
+        ) -> io::Result<()> {
+            if matches!(escape, CharEscape::AsciiControl(0)) {
+                return Ok(());
+            }
+            CompactFormatter.write_char_escape(out, escape)
+        }
+    }
+
+    let mut bytes = Vec::new();
+    content.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut bytes,
+        PostgresJson,
+    ))?;
+    Ok(String::from_utf8(bytes)?)
+}
+
 impl VigilDb {
     /// Insert or update session (atomic UPSERT)
     pub async fn insert_session(&self, session: &EmailSession) -> Result<bool> {
@@ -455,16 +581,17 @@ impl VigilDb {
             .bind(&id_str)
             .fetch_optional(&self.pool)
             .await?;
-        let is_new = existing.is_none();
+        Self::upsert_session(&self.pool, session).await?;
+        Ok(existing.is_none())
+    }
 
+    pub(crate) async fn upsert_session<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        session: &EmailSession,
+    ) -> Result<()> {
+        let id_str = session.id.to_string();
         let rcpt_to = serde_json::to_string(&session.rcpt_to)?;
-        // PostgreSQL JSONB \u0000 Unicode
-        let content = {
-            let raw = serde_json::to_string(&session.content)?;
-            let sanitized = raw.replace("\\u0000", "");
-            serde_json::from_str::<serde_json::Value>(&sanitized)?
-        };
-
+        let content = encode_session_content(&session.content)?;
         let message_id = session.message_id.clone().or_else(|| {
             session
                 .content
@@ -483,8 +610,7 @@ impl VigilDb {
         let sender_domain = session
             .mail_from
             .as_deref()
-            .and_then(|m| m.split('@').nth(1))
-            .map(|d| d.to_lowercase());
+            .and_then(extract_session_sender_domain);
         let bounce_metadata = extract_bounce_metadata(
             session.mail_from.as_deref(),
             session.subject.as_deref(),
@@ -495,79 +621,51 @@ impl VigilDb {
                 .or(session.content.body_html.as_deref()),
         );
 
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (
-                id, protocol, client_ip, client_port, server_ip, server_port,
-                started_at, ended_at, started_at_ts, ended_at_ts, status, packet_count, total_bytes,
-                mail_from, rcpt_to, subject, content, email_count, error_reason, message_id, auth_info,
-                sender_domain, source, bounce_metadata_ready, bounce_candidate,
-                bounce_reported_alert, bounce_target_addresses
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::timestamptz, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
-            ON CONFLICT(id) DO UPDATE SET
-                started_at_ts = COALESCE(sessions.started_at_ts, excluded.started_at_ts),
-                ended_at = excluded.ended_at,
-                ended_at_ts = excluded.ended_at_ts,
-                status = excluded.status,
-                packet_count = excluded.packet_count,
-                total_bytes = excluded.total_bytes,
-                mail_from = COALESCE(excluded.mail_from, sessions.mail_from),
-                sender_domain = COALESCE(excluded.sender_domain, sessions.sender_domain),
-                rcpt_to = excluded.rcpt_to,
-                subject = COALESCE(excluded.subject, sessions.subject),
-                content = CASE
-                    WHEN sessions.content_has_body AND NOT excluded.content_has_body
-                    THEN sessions.content
-                    ELSE excluded.content
-                END,
-                email_count = excluded.email_count,
-                error_reason = excluded.error_reason,
-                message_id = COALESCE(excluded.message_id, sessions.message_id),
-                auth_info = COALESCE(excluded.auth_info, sessions.auth_info),
-                source = excluded.source,
-                bounce_metadata_ready = excluded.bounce_metadata_ready,
-                bounce_candidate = sessions.bounce_candidate OR excluded.bounce_candidate,
-                bounce_reported_alert = sessions.bounce_reported_alert OR excluded.bounce_reported_alert,
-                bounce_target_addresses = COALESCE(excluded.bounce_target_addresses, sessions.bounce_target_addresses)
-            "#,
-        )
-        .bind(&id_str)
-        .bind(match session.protocol { Protocol::Smtp => "SMTP", Protocol::Pop3 => "POP3", Protocol::Imap => "IMAP", Protocol::Http => "HTTP", Protocol::Unknown => "UNKNOWN" })
-        .bind(&session.client_ip)
-        .bind(session.client_port as i32)
-        .bind(&session.server_ip)
-        .bind(session.server_port as i32)
-        .bind(session.started_at.to_rfc3339())
-        .bind(session.ended_at.map(|t| t.to_rfc3339()))
-        .bind(session.started_at.to_rfc3339())
-        .bind(session.ended_at.map(|t| t.to_rfc3339()))
-        .bind(format!("{:?}", session.status))
-        .bind(session.packet_count as i32)
-        .bind(session.total_bytes as i64)
-        .bind(&session.mail_from)
-        .bind(&rcpt_to)
-        .bind(&session.subject)
-        .bind(&content)
-        .bind(session.email_count as i32)
-        .bind(&session.error_reason)
-        .bind(&message_id)
-        .bind(&auth_info)
-        .bind(&sender_domain)
-        .bind(session.source.to_string())
-        .bind(bounce_metadata.ready)
-        .bind(bounce_metadata.candidate)
-        .bind(bounce_metadata.reported_alert)
-        .bind(&bounce_metadata.target_addresses_json)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(INSERT_SESSION_SQL.as_str()))
+            .bind(&id_str)
+            .bind(match session.protocol {
+                Protocol::Smtp => "SMTP",
+                Protocol::Pop3 => "POP3",
+                Protocol::Imap => "IMAP",
+                Protocol::Http => "HTTP",
+                Protocol::Unknown => "UNKNOWN",
+            })
+            .bind(&session.client_ip)
+            .bind(session.client_port as i32)
+            .bind(&session.server_ip)
+            .bind(session.server_port as i32)
+            .bind(session.started_at.to_rfc3339())
+            .bind(session.ended_at.map(|t| t.to_rfc3339()))
+            .bind(session.started_at.to_rfc3339())
+            .bind(session.ended_at.map(|t| t.to_rfc3339()))
+            .bind(format!("{:?}", session.status))
+            .bind(session.packet_count as i32)
+            .bind(session.total_bytes as i64)
+            .bind(&session.mail_from)
+            .bind(&rcpt_to)
+            .bind(&session.subject)
+            .bind(&content)
+            .bind(session.email_count as i32)
+            .bind(&session.error_reason)
+            .bind(&message_id)
+            .bind(&auth_info)
+            .bind(&sender_domain)
+            .bind(session.source.to_string())
+            .bind(bounce_metadata.ready)
+            .bind(bounce_metadata.candidate)
+            .bind(bounce_metadata.reported_alert)
+            .bind(&bounce_metadata.target_addresses_json)
+            .bind(session.transport_tls)
+            .execute(executor)
+            .await?;
 
-        Ok(is_new)
+        Ok(())
     }
 
     /// Batch insert sessions (transaction + multi-row UPSERT)
     ///
-    /// Use dynamic multi-row VALUES instead of row-by-row INSERT, reduce N DB round-trips to ceil(N/CHUNK).
-    /// PostgreSQL parameter limit ~65535, 19 cols x 500 rows = 9500 params, within safe range.
+    /// Each SQL batch may contain up to 500 distinct IDs. Repeated snapshots of
+    /// an ID are merged in their input order within the same transaction.
     pub async fn insert_sessions_batch(
         &self,
         sessions: &[EmailSession],
@@ -577,22 +675,17 @@ impl VigilDb {
         }
 
         let ids: Vec<String> = sessions.iter().map(|s| s.id.to_string()).collect();
-        let placeholders = (1..=ids.len())
-            .map(|i| format!("${}", i))
-            .collect::<Vec<_>>()
-            .join(",");
-        let query_str = format!("SELECT id FROM sessions WHERE id IN ({})", placeholders);
-        let mut q = sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(query_str.as_str()));
-        for id in &ids {
-            q = q.bind(id);
-        }
-        let existing_rows = q.fetch_all(&self.pool).await?;
+        let existing_rows =
+            sqlx::query_as::<_, (String,)>("SELECT id FROM sessions WHERE id = ANY($1::text[])")
+                .bind(&ids)
+                .fetch_all(&self.pool)
+                .await?;
         let existing_ids: std::collections::HashSet<String> =
             existing_rows.into_iter().map(|(id,)| id).collect();
 
         // Preprocessing: serialize all params (avoid serde errors in SQL build loop)
-        const COLS_PER_ROW: usize = 27;
-        const BATCH_CHUNK_SIZE: usize = 500; // 500 x 27 = 13500 params, well under 65535
+        const COLS_PER_ROW: usize = 28;
+        const BATCH_CHUNK_SIZE: usize = 500; // 500 x 28 = 14000 params, well under 65535
 
         struct PreparedSession {
             id_str: String,
@@ -611,25 +704,31 @@ impl VigilDb {
             mail_from: Option<String>,
             rcpt_to: String,
             subject: Option<String>,
-            content: serde_json::Value,
+            content: String,
             email_count: i32,
             error_reason: Option<String>,
             message_id: Option<String>,
             auth_info: Option<serde_json::Value>,
             sender_domain: Option<String>,
             source: String,
+            transport_tls: Option<bool>,
             bounce_metadata: BounceMetadata,
         }
 
-        let mut prepared: Vec<PreparedSession> = Vec::with_capacity(sessions.len());
-        for session in sessions {
+        // PostgreSQL forbids updating one conflict key twice in a VALUES
+        // statement. Apply successive snapshots of each UUID in successive
+        // rounds, batching independent UUIDs together in each round.
+        let mut rounds: Vec<Vec<PreparedSession>> = Vec::new();
+        let mut occurrences = std::collections::HashMap::new();
+        let mut is_new_vec = Vec::with_capacity(sessions.len());
+        for (session, id) in sessions.iter().zip(&ids) {
+            let round = occurrences.entry(session.id).or_insert(0usize);
+            if *round == rounds.len() {
+                rounds.push(Vec::new());
+            }
+            is_new_vec.push(*round == 0 && !existing_ids.contains(id));
             let rcpt_to = serde_json::to_string(&session.rcpt_to)?;
-            // PostgreSQL JSONB \u0000 Unicode
-            let content = {
-                let raw = serde_json::to_string(&session.content)?;
-                let sanitized = raw.replace("\\u0000", "");
-                serde_json::from_str::<serde_json::Value>(&sanitized)?
-            };
+            let content = encode_session_content(&session.content)?;
             let message_id = session.message_id.clone().or_else(|| {
                 session
                     .content
@@ -642,8 +741,8 @@ impl VigilDb {
                 safe.password = None;
                 serde_json::to_value(&safe).ok()
             });
-            prepared.push(PreparedSession {
-                id_str: session.id.to_string(),
+            rounds[*round].push(PreparedSession {
+                id_str: id.clone(),
                 protocol: match session.protocol {
                     Protocol::Smtp => "SMTP",
                     Protocol::Pop3 => "POP3",
@@ -673,9 +772,9 @@ impl VigilDb {
                 sender_domain: session
                     .mail_from
                     .as_deref()
-                    .and_then(|m| m.split('@').nth(1))
-                    .map(|d| d.to_lowercase()),
+                    .and_then(extract_session_sender_domain),
                 source: session.source.to_string(),
+                transport_tls: session.transport_tls,
                 bounce_metadata: extract_bounce_metadata(
                     session.mail_from.as_deref(),
                     session.subject.as_deref(),
@@ -686,24 +785,16 @@ impl VigilDb {
                         .or(session.content.body_html.as_deref()),
                 ),
             });
+            *round += 1;
         }
 
         let mut tx = self.pool.begin().await?;
-        let is_new_vec: Vec<bool> = sessions
-            .iter()
-            .map(|s| !existing_ids.contains(&s.id.to_string()))
-            .collect();
 
-        for chunk in prepared.chunks(BATCH_CHUNK_SIZE) {
-            let mut sql = String::from(
-                "INSERT INTO sessions (\
-                    id, protocol, client_ip, client_port, server_ip, server_port, \
-                    started_at, ended_at, started_at_ts, ended_at_ts, status, packet_count, total_bytes, \
-                    mail_from, rcpt_to, subject, content, email_count, error_reason, message_id, auth_info, \
-                    sender_domain, source, bounce_metadata_ready, bounce_candidate,\
-                    bounce_reported_alert, bounce_target_addresses\
-                ) VALUES ",
-            );
+        for chunk in rounds
+            .iter()
+            .flat_map(|round| round.chunks(BATCH_CHUNK_SIZE))
+        {
+            let mut sql = String::from(INSERT_SESSION_PREFIX);
 
             let mut param_idx = 1u32;
             for (i, _) in chunk.iter().enumerate() {
@@ -720,39 +811,15 @@ impl VigilDb {
                     sql.push_str(&(param_idx + col as u32).to_string());
                     if col == 8 || col == 9 {
                         sql.push_str("::timestamptz");
+                    } else if col == 16 {
+                        sql.push_str("::text::jsonb");
                     }
                 }
                 sql.push(')');
                 param_idx += COLS_PER_ROW as u32;
             }
 
-            sql.push_str(
-                " ON CONFLICT(id) DO UPDATE SET \
-                    started_at_ts = COALESCE(sessions.started_at_ts, excluded.started_at_ts), \
-                    ended_at = excluded.ended_at, \
-                    ended_at_ts = excluded.ended_at_ts, \
-                    status = excluded.status, \
-                    packet_count = excluded.packet_count, \
-                    total_bytes = excluded.total_bytes, \
-                    mail_from = COALESCE(excluded.mail_from, sessions.mail_from), \
-                    sender_domain = COALESCE(excluded.sender_domain, sessions.sender_domain), \
-                    rcpt_to = excluded.rcpt_to, \
-                    subject = COALESCE(excluded.subject, sessions.subject), \
-                    content = CASE \
-                        WHEN sessions.content_has_body AND NOT excluded.content_has_body \
-                        THEN sessions.content \
-                        ELSE excluded.content \
-                    END, \
-                    email_count = excluded.email_count, \
-                    error_reason = excluded.error_reason, \
-                    message_id = COALESCE(excluded.message_id, sessions.message_id), \
-                    auth_info = COALESCE(excluded.auth_info, sessions.auth_info), \
-                    source = excluded.source, \
-                    bounce_metadata_ready = excluded.bounce_metadata_ready, \
-                    bounce_candidate = sessions.bounce_candidate OR excluded.bounce_candidate, \
-                    bounce_reported_alert = sessions.bounce_reported_alert OR excluded.bounce_reported_alert, \
-                    bounce_target_addresses = COALESCE(excluded.bounce_target_addresses, sessions.bounce_target_addresses)",
-            );
+            sql.push_str(SESSION_CONFLICT_SQL);
 
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for row in chunk {
@@ -783,40 +850,31 @@ impl VigilDb {
                     .bind(row.bounce_metadata.ready)
                     .bind(row.bounce_metadata.candidate)
                     .bind(row.bounce_metadata.reported_alert)
-                    .bind(&row.bounce_metadata.target_addresses_json);
+                    .bind(&row.bounce_metadata.target_addresses_json)
+                    .bind(row.transport_tls);
             }
             query.execute(&mut *tx).await?;
         }
-
-        let count = prepared.len();
 
         // Commit write transaction first (release write lock), then read back merged version
         // This way read query wont be blocked by write lock for 3+ seconds
         tx.commit().await?;
 
-        let merged_placeholders = (1..=ids.len())
-            .map(|i| format!("${}", i))
-            .collect::<Vec<_>>()
-            .join(",");
-        let merged_query_str = format!(
+        let merged_rows = sqlx::query_as::<_, SessionRow>(
             "SELECT id, protocol, client_ip, client_port, server_ip, server_port, \
              started_at, ended_at, status, packet_count, total_bytes, \
-             mail_from, rcpt_to, subject, content::TEXT as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source \
-             FROM sessions WHERE id IN ({})",
-            merged_placeholders
-        );
-        let mut mq =
-            sqlx::query_as::<_, SessionRow>(sqlx::AssertSqlSafe(merged_query_str.as_str()));
-        for id in &ids {
-            mq = mq.bind(id);
-        }
-        let merged_rows: Vec<SessionRow> = mq.fetch_all(&self.pool).await?;
+             mail_from, rcpt_to, subject, content::TEXT as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source, transport_tls \
+             FROM sessions WHERE id = ANY($1::text[])",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?;
         let merged: Vec<EmailSession> = merged_rows
             .into_iter()
             .filter_map(|r| row_to_session(r).ok())
             .collect();
 
-        Ok((count, is_new_vec, merged))
+        Ok((sessions.len(), is_new_vec, merged))
     }
 
     /// Get session list
@@ -955,7 +1013,7 @@ impl VigilDb {
              s.started_at, s.ended_at, s.status, s.packet_count, s.total_bytes, \
              s.mail_from, s.rcpt_to, s.subject, {content_projection} AS content_summary, \
              s.email_count, s.error_reason, s.message_id, s.auth_info::TEXT as auth_info, \
-             v.threat_level, v.threat_type, s.source \
+             v.threat_level, v.threat_type, s.source, s.transport_tls \
              FROM page JOIN sessions s ON s.id = page.id \
              LEFT JOIN security_verdicts v ON v.session_id = s.id \
              ORDER BY page.started_at DESC, page.id DESC"
@@ -1289,7 +1347,7 @@ impl VigilDb {
         let row: Option<SessionRow> = sqlx::query_as(
             "SELECT id, protocol, client_ip, client_port, server_ip, server_port, \
              started_at, ended_at, status, packet_count, total_bytes, \
-             mail_from, rcpt_to, subject, content::TEXT as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source \
+             mail_from, rcpt_to, subject, content::TEXT as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source, transport_tls \
              FROM sessions WHERE id = $1"
         )
         .bind(id.to_string())
@@ -1311,7 +1369,7 @@ impl VigilDb {
         let query = format!(
             "SELECT id, protocol, client_ip, client_port, server_ip, server_port, \
              started_at, ended_at, status, packet_count, total_bytes, \
-             mail_from, rcpt_to, subject, {content_expr} as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source \
+             mail_from, rcpt_to, subject, {content_expr} as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source, transport_tls \
              FROM sessions WHERE id = $1"
         );
         let row: Option<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
@@ -1339,7 +1397,7 @@ impl VigilDb {
         let query_str = format!(
             "SELECT id, protocol, client_ip, client_port, server_ip, server_port, \
              started_at, ended_at, status, packet_count, total_bytes, \
-             mail_from, rcpt_to, subject, content::TEXT as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source \
+             mail_from, rcpt_to, subject, content::TEXT as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source, transport_tls \
              FROM sessions WHERE id IN ({})",
             placeholders
         );
@@ -1367,7 +1425,7 @@ impl VigilDb {
         let rows: Vec<SessionRow> = sqlx::query_as(
             "SELECT id, protocol, client_ip, client_port, server_ip, server_port, \
              started_at, ended_at, status, packet_count, total_bytes, \
-             mail_from, rcpt_to, subject, content::TEXT as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source \
+             mail_from, rcpt_to, subject, content::TEXT as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source, transport_tls \
              FROM sessions WHERE message_id = $1 AND id != $2 ORDER BY started_at ASC"
         )
         .bind(message_id)
@@ -1393,7 +1451,7 @@ impl VigilDb {
         let query = format!(
             "SELECT id, protocol, client_ip, client_port, server_ip, server_port, \
              started_at, ended_at, status, packet_count, total_bytes, \
-             mail_from, rcpt_to, subject, {content_expr} as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source \
+             mail_from, rcpt_to, subject, {content_expr} as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source, transport_tls \
              FROM sessions WHERE message_id = $1 AND id != $2 ORDER BY started_at ASC"
         );
         let rows: Vec<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
@@ -1430,7 +1488,7 @@ impl VigilDb {
         let query = format!(
             "SELECT id, protocol, client_ip, client_port, server_ip, server_port, \
              started_at, ended_at, status, packet_count, total_bytes, \
-             mail_from, rcpt_to, subject, {content_expr} as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source \
+             mail_from, rcpt_to, subject, {content_expr} as content, email_count, error_reason, message_id, auth_info::TEXT as auth_info, source, transport_tls \
              FROM sessions \
              WHERE id != $1 \
                AND client_ip = $2 \
@@ -1521,6 +1579,7 @@ fn row_to_session(row: SessionRow) -> Result<EmailSession> {
         threat_level: None,
         threat_type: None,
         source: parse_session_source(row.source.as_deref()),
+        transport_tls: row.transport_tls,
         smtp_helo: None,
         release_rescan: None,
     })
@@ -1604,6 +1663,7 @@ fn list_row_to_session(row: SessionListRow) -> Result<EmailSession> {
         threat_level: row.threat_level,
         threat_type: row.threat_type,
         source: parse_session_source(row.source.as_deref()),
+        transport_tls: row.transport_tls,
         smtp_helo: None,
         release_rescan: None,
     })
@@ -1666,7 +1726,7 @@ mod tests {
 
     use super::{
         SENDER_RELATIONSHIP_HISTORY_SQL, TRUSTED_HISTORY_VERDICT_PREDICATE,
-        sender_history_exists_sql,
+        extract_session_sender_domain, sender_history_exists_sql,
     };
 
     #[test]
@@ -1725,5 +1785,22 @@ mod tests {
         assert!(sql.contains("ORDER BY v.created_at DESC, v.id DESC"));
         assert!(sql.contains("lower(recipient.value) = ANY($2::text[])"));
         assert!(sql.contains("FILTER (WHERE recipient_match)"));
+    }
+
+    #[test]
+    fn test_extract_session_sender_domain_strips_comments_and_preserves_underscore_spoofs() {
+        assert_eq!(
+            extract_session_sender_domain("MAILER-DAEMON@gateway.example (Mail Delivery System)"),
+            Some("gateway.example".to_string())
+        );
+        assert_eq!(
+            extract_session_sender_domain("\"Mailer\" <mailer@Sub.Example.COM.>"),
+            Some("sub.example.com".to_string())
+        );
+        assert_eq!(
+            extract_session_sender_domain("admin@bank.example_"),
+            Some("bank.example_".to_string())
+        );
+        assert_eq!(extract_session_sender_domain("<>"), None);
     }
 }

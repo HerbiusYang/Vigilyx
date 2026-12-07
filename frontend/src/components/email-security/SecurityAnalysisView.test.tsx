@@ -124,7 +124,6 @@ describe('SecurityAnalysisView module availability', () => {
     ['rmm_detect', 'RMM Weaponization Detection', '远程管理诱导检测', 'Remote Management Lure Detection'],
     ['prompt_injection_scan', 'Prompt Injection Detection', '提示注入扫描', 'Prompt Injection Scan'],
     ['aitm_detect', 'AitM Phishing Detection', '中间人钓鱼检测', 'AiTM Detection'],
-    ['toad_detect', 'TOAD backend label', '电话回拨钓鱼检测', 'Telephone-Oriented Attack Detection'],
     ['sandbox_scan', 'Sandbox backend label', '附件沙箱检测', 'Attachment Sandbox Scan'],
   ] as const
 

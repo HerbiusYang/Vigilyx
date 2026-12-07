@@ -9,16 +9,6 @@ if grep -qE '^name = "rsa"$' Cargo.lock; then
   exit 1
 fi
 
-# SQLx 0.9 resolves its optional SQLite driver into Cargo.lock even though this
-# workspace only uses PostgreSQL. RUSTSEC-2026-0459 affects that unused driver's
-# bundled SQLite. Permit the lock-only advisory only after proving SQLite is
-# absent from every workspace feature/target graph. Fail closed if resolution
-# fails or a future feature activates SQLite; never extend this to used crates.
-dependency_tree="$(cargo tree --locked --workspace --all-features --target all --prefix none --color never)"
-if grep -qE '^(libsqlite3-sys|sqlx-sqlite|rusqlite) v' <<< "$dependency_tree"; then
-  echo "RustSec exception must be reviewed: SQLite is active in the workspace" >&2
-  exit 1
-fi
-
-cargo audit \
-  --ignore RUSTSEC-2026-0459
+# SQLx 0.9.1 resolves libsqlite3-sys 0.40.0 (patched for RUSTSEC-2026-0459), so
+# no advisory exceptions are needed.
+cargo audit

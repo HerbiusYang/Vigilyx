@@ -110,9 +110,10 @@ fn is_candidate(ctx: &SecurityContext, url: &str, suspicious: bool) -> bool {
 
 pub(crate) fn collect_candidates(
     ctx: &SecurityContext,
-) -> Vec<(String, EmailLinkExtractionSource)> {
+) -> (Vec<(String, EmailLinkExtractionSource)>, bool) {
     let mut seen = HashSet::new();
-    ctx.analysis_link_observations()
+    let mut candidates = ctx
+        .analysis_link_observations()
         .into_iter()
         .filter_map(|observation| {
             let target = effective_target(&observation.link.url)?;
@@ -123,8 +124,11 @@ pub(crate) fn collect_candidates(
             }
             Some((target, observation.extraction_source))
         })
-        .take(MAX_CANDIDATE_URLS)
-        .collect()
+        .take(MAX_CANDIDATE_URLS + 1)
+        .collect::<Vec<_>>();
+    let limited = candidates.len() > MAX_CANDIDATE_URLS;
+    candidates.truncate(MAX_CANDIDATE_URLS);
+    (candidates, limited)
 }
 
 fn report_threat_level(score: f64) -> ThreatLevel {
@@ -183,12 +187,12 @@ impl SecurityModule for UrlSandboxScanModule {
     fn should_run(&self, ctx: &SecurityContext) -> bool {
         self.client.is_some()
             && env_enabled("SANDBOX_URL_ANALYSIS_ENABLED")
-            && !collect_candidates(ctx).is_empty()
+            && !collect_candidates(ctx).0.is_empty()
     }
 
     async fn analyze(&self, ctx: &SecurityContext) -> Result<ModuleResult, EngineError> {
         let start = Instant::now();
-        let candidates = collect_candidates(ctx);
+        let (candidates, limited) = collect_candidates(ctx);
         let Some(client) = self.client.as_ref() else {
             return Ok(ModuleResult::not_applicable(
                 &self.meta.id,
@@ -313,6 +317,11 @@ impl SecurityModule for UrlSandboxScanModule {
             bpa: Some(bpa),
             engine_id: Some("url_analysis".to_string()),
         };
+        if limited {
+            result.details["candidate_limit_reached"] = true.into();
+            result.details["scan_status"] = "partial".into();
+            result.mark_inspection_incomplete("eligible URLs exceeded the dynamic scan limit");
+        }
         if !failures.is_empty() {
             result.mark_inspection_incomplete("one or more dynamic URL sandbox tasks failed");
         }
@@ -359,7 +368,27 @@ mod tests {
             text: None,
             suspicious: true,
         });
-        assert!(collect_candidates(&tracking).is_empty());
+        assert!(collect_candidates(&tracking).0.is_empty());
+    }
+
+    #[test]
+    fn distinct_eligible_targets_over_the_cap_record_partial_coverage() {
+        let link = EmailLink {
+            url: "https://mail.example.invalid/verify/0".into(),
+            text: None,
+            suspicious: true,
+        };
+        let mut ctx = context(link.clone());
+        Arc::make_mut(&mut ctx.session)
+            .content
+            .links
+            .extend((1..=MAX_CANDIDATE_URLS).map(|n| EmailLink {
+                url: format!("https://mail.example.invalid/verify/{n}"),
+                ..link.clone()
+            }));
+        let (selected, limited) = collect_candidates(&ctx);
+        assert!(limited);
+        assert_eq!(selected.len(), MAX_CANDIDATE_URLS);
     }
 
     #[test]
@@ -369,6 +398,6 @@ mod tests {
             text: Some("review".to_string()),
             suspicious: false,
         });
-        assert_eq!(collect_candidates(&ctx).len(), 1);
+        assert_eq!(collect_candidates(&ctx).0.len(), 1);
     }
 }

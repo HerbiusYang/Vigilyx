@@ -6,13 +6,15 @@ import { EVENTS } from '../../utils/events'
 import DataSecurity from './DataSecurity'
 import '../../i18n'
 
+const policyMock = { enabled: true, loading: false, error: false }
 vi.mock('../../utils/api', () => ({ apiFetch: vi.fn() }))
-vi.mock('../../hooks/usePrivacyPolicy', () => ({ usePrivacyPolicy: () => ({ enabled: true, loading: false, error: false }) }))
+vi.mock('../../hooks/usePrivacyPolicy', () => ({ usePrivacyPolicy: () => policyMock }))
 vi.mock('./OverviewTab', () => ({ OverviewTab: ({ stats }: { stats: { total_incidents: number } | null }) => <div data-testid="overview">{stats?.total_incidents ?? 'waiting'}</div> }))
-vi.mock('./IncidentsTab', () => ({ IncidentsTab: () => <div>incident detail</div> }))
+vi.mock('./IncidentsTab', () => ({ IncidentsTab: ({ privacyMode }: { privacyMode: boolean }) => <div>{`incident detail:${privacyMode}`}</div> }))
 
 describe('data-security request scheduling', () => {
   beforeEach(() => {
+    policyMock.enabled = true
     vi.mocked(apiFetch).mockReset()
     Object.defineProperty(document, 'hidden', { configurable: true, value: false })
   })
@@ -20,8 +22,14 @@ describe('data-security request scheduling', () => {
 
   it('opens incident details without querying all-time overview aggregates', async () => {
     render(<MemoryRouter initialEntries={['/data-security/incidents/incident-1']}><DataSecurity /></MemoryRouter>)
-    await screen.findByText('incident detail')
+    await screen.findByText('incident detail:true')
     expect(apiFetch).not.toHaveBeenCalled()
+  })
+
+  it('uses the database privacy policy on portal routes instead of forcing privacy from portal mode', async () => {
+    policyMock.enabled = false
+    render(<MemoryRouter initialEntries={['/portal/incidents/incident-1']}><DataSecurity /></MemoryRouter>)
+    await screen.findByText('incident detail:false')
   })
 
   it('shows overview results while engine status is still pending', async () => {

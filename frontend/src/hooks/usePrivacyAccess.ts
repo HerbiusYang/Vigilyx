@@ -11,7 +11,7 @@ import { apiFetch } from '../utils/api'
 
 export const PRIVACY_LEASE_HEADER = 'X-Vigilyx-Privacy-Lease'
 
-export interface CreatePrivacyRequestInput {
+interface CreatePrivacyRequestInput {
   resource_type: PrivacyResourceRef['resource_type']
   resource_id: string
   scopes: PrivacyScope[]
@@ -226,6 +226,9 @@ export function usePrivacyAccess(resource: PrivacyResourceRef | null = null) {
     error,
     isAdmin: context?.current_user.role === 'admin' || context?.current_user.permissions.includes('privacy.request') === true,
     isAudit: context?.current_user.role === 'audit' || context?.current_user.permissions.includes('privacy.approve') === true,
+    canManagePolicy: context?.current_user.role_id === 'role-admin'
+      && context.current_user.permissions.includes('platform.manage')
+      && context.current_user.permissions.includes('privacy.request'),
     canUse,
     leaseHeaders,
     request,

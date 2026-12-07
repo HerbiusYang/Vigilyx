@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import type { EmailSession, ApiResponse, PaginatedResponse, Protocol } from '../../types'
 import { decodeMimeWord } from '../../utils/mime'
-import { formatDate, getRelativeTime, getServerNowMs, isEncryptedPort } from '../../utils/format'
+import { formatDate, getRelativeTime, getServerNowMs, isOpaqueTlsCapture, sessionTransportTls } from '../../utils/format'
 import { apiFetch } from '../../utils/api'
 
 type TimeFilter = 'ALL' | '30m' | '1h' | '6h' | '24h'
@@ -23,7 +23,8 @@ function buildChainNodes(current: EmailSession, related: EmailSession[]) {
     clientPort: number
     serverIp: string
     serverPort: number
-    encrypted: boolean
+    encrypted: boolean | undefined
+    opaqueCapture: boolean
     protocol: string
     isCurrent: boolean
     hasContent: boolean
@@ -31,7 +32,7 @@ function buildChainNodes(current: EmailSession, related: EmailSession[]) {
   }[] = []
 
   for (const s of all) {
-    const enc = s.content?.is_encrypted || isEncryptedPort(s.server_port)
+    const enc = sessionTransportTls(s)
     const hasContent = !!(s.content?.body_text || s.content?.body_html)
     nodes.push({
       id: s.id,
@@ -40,6 +41,7 @@ function buildChainNodes(current: EmailSession, related: EmailSession[]) {
       serverIp: s.server_ip,
       serverPort: s.server_port,
       encrypted: enc,
+      opaqueCapture: isOpaqueTlsCapture(s),
       protocol: s.protocol,
       isCurrent: s.id === current.id,
       hasContent,
@@ -275,8 +277,7 @@ export default function EncryptedLogs() {
             </tr></thead>
             <tbody>
               {sessions.map(s => {
-                const isEncrypted = s.content?.is_encrypted || isEncryptedPort(s.server_port)
-                const hasContent = !!(s.content?.body_text || s.content?.body_html)
+                const opaqueCapture = isOpaqueTlsCapture(s)
                 const isExpanded = expandedRows.has(s.id)
                 const related = relatedCache[s.id]
                 const isLoadingRelated = relatedLoading.has(s.id)
@@ -295,7 +296,7 @@ export default function EncryptedLogs() {
                       <td title={formatDate(s.started_at)}>{getRelativeTime(s.started_at)}</td>
                       <td>
                         <span className={`protocol-badge ${s.protocol.toLowerCase()}`}>{s.protocol}</span>
-                        {isEncrypted && <span className="encrypted-badge small" style={{marginLeft:4}}>TLS</span>}
+                        {sessionTransportTls(s) && <span className="encrypted-badge small" style={{marginLeft:4}}>TLS</span>}
                       </td>
                       <td><span className={`status-badge ${s.status}`}>{t('logs.status.' + s.status, { defaultValue: s.status })}</span></td>
                       <td className="mono-cell">{highlight(`${s.client_ip}:${s.client_port}`)}</td>
@@ -309,10 +310,10 @@ export default function EncryptedLogs() {
                           : '-'}
                       </td>
                       <td className="subject-cell">
-                        {highlight(decodeMimeWord(s.subject)) || (isEncrypted ? t('logs.encrypted') : t('logs.noSubject'))}
+                        {highlight(decodeMimeWord(s.subject)) || (opaqueCapture ? t('logs.encrypted') : t('logs.noSubject'))}
                       </td>
                       <td>
-                        {hasContent || !isEncrypted ? (
+                        {!opaqueCapture ? (
                           <Link to={`/emails/${s.id}`} className="table-action">{t('logs.detail')}</Link>
                         ) : (
                           <span className="table-action disabled">{t('logs.encryptedShort')}</span>
@@ -351,7 +352,7 @@ export default function EncryptedLogs() {
                                         <span className={`protocol-badge small ${node.protocol.toLowerCase()}`}>{node.protocol}</span>
                                         {node.encrypted
                                           ? <span className="chain-tls-badge">TLS</span>
-                                          : <span className="chain-plain-badge">{t('logs.plaintext')}</span>
+                                          : node.encrypted === false && <span className="chain-plain-badge">{t('logs.plaintext')}</span>
                                         }
                                         {node.hasContent && <span className="chain-content-badge">{t('logs.hasContent')}</span>}
                                         {node.isCurrent && <span className="chain-current-badge">{t('logs.current')}</span>}
@@ -364,7 +365,7 @@ export default function EncryptedLogs() {
                                         <span className="chain-ip">{node.serverIp}:{node.serverPort}</span>
                                       </div>
                                       <div className="chain-hop-time">{formatDate(node.time)}</div>
-                                      {!node.isCurrent && (
+                                      {!node.isCurrent && !node.opaqueCapture && (
                                         <Link to={`/emails/${node.id}`} className="chain-hop-link">{t('logs.viewHop')}</Link>
                                       )}
                                     </div>
@@ -383,7 +384,7 @@ export default function EncryptedLogs() {
                                   const parts: string[] = []
                                   for (let i = 0; i < nodes.length; i++) {
                                     if (i === 0) parts.push(nodes[i].clientIp)
-                                    parts.push(nodes[i].encrypted ? '--TLS-->' : `--${t('logs.plaintext')}-->`)
+                                    parts.push(nodes[i].encrypted ? '--TLS-->' : nodes[i].encrypted === false ? `--${t('logs.plaintext')}-->` : '-->')
                                     parts.push(nodes[i].serverIp)
                                   }
                                   return <code className="chain-summary-path">{parts.join(' ')}</code>

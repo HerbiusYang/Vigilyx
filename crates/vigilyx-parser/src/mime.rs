@@ -20,6 +20,7 @@
 //! - multipart: Add depthlimitprevent Overflow
 //! - from_utf8_lossy: from_utf8, Failed fallback
 
+use crate::smime::{self, SmimePayload};
 use encoding_rs::{Encoding, WINDOWS_1251};
 use memchr::memmem;
 use sha2::{Digest, Sha256};
@@ -29,6 +30,7 @@ use tracing::{debug, warn};
 use vigilyx_core::magic_bytes::split_uuencode_frame;
 use vigilyx_core::{
     EmailAttachment, EmailContent, EmailLink, MAX_EMAIL_LINKS, MAX_RETAINED_RAW_MIME_BYTES,
+    SmimeInspection,
 };
 
 /// Hard upper bound for message parsing size (prevents OOM).
@@ -379,8 +381,8 @@ impl MimeParser {
         let missing_top_level_content_type = idx.content_type.is_none();
 
         // Parsebody (Use ascii_starts_with_ci Avoid to_lowercase Allocate)
+        let mut total_parts = 0usize;
         if ascii_starts_with_ci(content_type, "multipart/") {
-            let mut total_parts = 0usize;
             self.parse_multipart_inner(
                 &mut content,
                 content_type,
@@ -399,14 +401,7 @@ impl MimeParser {
             // attachment. Route the top-level entity through the same
             // classification path as child parts so a single-part payload
             // cannot disappear from attachment scanning.
-            self.apply_decoded_part(
-                &mut content,
-                content_type,
-                content_disposition,
-                content_id,
-                is_attachment,
-                decoded,
-            )?;
+            self.apply_decoded_part(&mut content, &headers, &idx, decoded, 0, &mut total_parts)?;
 
             if !is_attachment
                 && (missing_top_level_content_type
@@ -500,12 +495,19 @@ impl MimeParser {
         )?;
 
         let relaxed = self.salvage_embedded_parts_relaxed(payload)?;
+        if (salvaged.body_text.is_none() && relaxed.body_text.is_some())
+            || (salvaged.body_html.is_none() && relaxed.body_html.is_some())
+        {
+            salvaged.decoded_body_truncated |= relaxed.decoded_body_truncated;
+        }
         if salvaged.body_text.is_none() {
             salvaged.body_text = relaxed.body_text;
         }
         if salvaged.body_html.is_none() {
             salvaged.body_html = relaxed.body_html;
         }
+        salvaged.truncated |= relaxed.truncated;
+        salvaged.smime_parts.extend(relaxed.smime_parts);
         if !relaxed.attachments.is_empty() {
             let mut seen_hashes: HashSet<String> = salvaged
                 .attachments
@@ -533,9 +535,11 @@ impl MimeParser {
             return Ok(());
         }
 
+        content.decoded_body_truncated = salvaged.decoded_body_truncated;
         content.body_text = salvaged.body_text;
         content.body_html = salvaged.body_html;
         content.attachments = salvaged.attachments;
+        content.smime_parts.extend(salvaged.smime_parts);
         content.truncated |= salvaged.truncated;
         content.dropped_attachments += salvaged.dropped_attachments;
         Ok(())
@@ -589,20 +593,15 @@ impl MimeParser {
             }
             let part_content_type = idx.content_type(&headers);
             let part_encoding = idx.encoding(&headers);
-            let decoded = self.decode_content(part_body, part_encoding)?;
-            let content_disposition = idx.disposition(&headers);
-            let content_id = idx.content_id(&headers);
-            let is_attachment =
-                Self::is_attachment_part(part_content_type, content_disposition, content_id);
-
-            self.apply_decoded_part(
-                &mut content,
+            let decode_input = Self::multipart_part_decode_slice(
+                part_body,
                 part_content_type,
-                content_disposition,
-                content_id,
-                is_attachment,
-                decoded,
-            )?;
+                idx.disposition(&headers),
+                idx.content_id(&headers),
+                part_encoding,
+            );
+            let decoded = self.decode_content(decode_input, part_encoding)?;
+            self.apply_decoded_part(&mut content, &headers, &idx, decoded, 0, &mut total_parts)?;
         }
 
         Ok(content)
@@ -768,8 +767,27 @@ impl MimeParser {
 
     /// HeaderAndbody (\r\n\r\n And \n\n delimited)
     fn split_headers_body<'a>(&self, data: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), MimeError> {
-        // priority \r\n\r\n
-        if let Some(pos) = self.header_end_finder.find(data) {
+        // Pick whichever header/body delimiter appears earliest so a later
+        // `\r\n\r\n` inside a nested part or binary attachment (such as a PDF
+        // stream) never overrides an earlier LF-only `\n\n` header separator.
+        let crlf_pos = self.header_end_finder.find(data).map(|pos| (pos, 4usize));
+        let lf_pos = self
+            .header_end_finder_lf
+            .find(data)
+            .map(|pos| (pos, 2usize));
+        let earliest = match (crlf_pos, lf_pos) {
+            (Some((a, a_len)), Some((b, b_len))) => {
+                if a <= b {
+                    Some((a, a_len))
+                } else {
+                    Some((b, b_len))
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some((pos, sep_len)) = earliest {
             if pos > MAX_HEADER_SIZE {
                 // An oversized header block (e.g. a 70KB X-Pad, still inside
                 // Postfix's 100KB header limit) used to abort the whole parse,
@@ -779,20 +797,9 @@ impl MimeParser {
                     header_bytes = pos,
                     "邮件Header超限 — 截断头块，保留正文继续解析"
                 );
-                return Ok((&data[..MAX_HEADER_SIZE], &data[pos + 4..]));
+                return Ok((&data[..MAX_HEADER_SIZE], &data[pos + sep_len..]));
             }
-            return Ok((&data[..pos], &data[pos + 4..]));
-        }
-        // : \n\n (Unix, MTA Use \r)
-        if let Some(pos) = self.header_end_finder_lf.find(data) {
-            if pos > MAX_HEADER_SIZE {
-                warn!(
-                    header_bytes = pos,
-                    "邮件Header超限 — 截断头块，保留正文继续解析"
-                );
-                return Ok((&data[..MAX_HEADER_SIZE], &data[pos + 2..]));
-            }
-            return Ok((&data[..pos], &data[pos + 2..]));
+            return Ok((&data[..pos], &data[pos + sep_len..]));
         }
         // not find linedelimited,possiblyonly Header
         if data.len() > MAX_HEADER_SIZE {
@@ -1028,14 +1035,7 @@ impl MimeParser {
             let is_attachment =
                 Self::is_attachment_part(part_content_type, content_disposition, content_id);
             if is_attachment {
-                self.apply_decoded_part(
-                    content,
-                    part_content_type,
-                    content_disposition,
-                    content_id,
-                    true,
-                    decoded,
-                )?;
+                self.apply_decoded_part(content, &headers, &idx, decoded, depth + 1, total_parts)?;
             } else if !decoded.data.iter().all(|b| b.is_ascii_whitespace()) {
                 let (text, decode_truncated) = decode_charset(
                     &decoded.data,
@@ -1047,21 +1047,41 @@ impl MimeParser {
             return Ok(true);
         }
 
-        let decoded = self.decode_content(part_body, part_encoding)?;
-        let content_disposition = idx.disposition(&headers);
-        let content_id = idx.content_id(&headers);
-        let is_attachment =
-            Self::is_attachment_part(part_content_type, content_disposition, content_id);
-
-        self.apply_decoded_part(
-            content,
+        let decode_input = Self::multipart_part_decode_slice(
+            part_body,
             part_content_type,
-            content_disposition,
-            content_id,
-            is_attachment,
-            decoded,
-        )?;
+            idx.disposition(&headers),
+            idx.content_id(&headers),
+            part_encoding,
+        );
+        let decoded = self.decode_content(decode_input, part_encoding)?;
+        self.apply_decoded_part(content, &headers, &idx, decoded, depth + 1, total_parts)?;
         Ok(true)
+    }
+
+    /// RFC 2046 §5.1.1: strip the single CRLF (or LF) owned by the following
+    /// `--boundary` delimiter from raw/unencoded attachment parts so binary
+    /// attachments (such as unencoded PDFs) do not acquire 2 spurious bytes.
+    fn multipart_part_decode_slice<'a>(
+        part_body: &'a [u8],
+        part_content_type: &str,
+        content_disposition: &str,
+        content_id: Option<&str>,
+        part_encoding: TransferEncoding,
+    ) -> &'a [u8] {
+        if Self::is_attachment_part(part_content_type, content_disposition, content_id)
+            && matches!(
+                part_encoding,
+                TransferEncoding::Binary | TransferEncoding::EightBit | TransferEncoding::SevenBit
+            )
+        {
+            part_body
+                .strip_suffix(b"\r\n")
+                .or_else(|| part_body.strip_suffix(b"\n"))
+                .unwrap_or(part_body)
+        } else {
+            part_body
+        }
     }
 
     /// Validate one delimiter candidate without collecting every match in the message.
@@ -1137,16 +1157,22 @@ impl MimeParser {
     fn apply_decoded_part(
         &self,
         content: &mut EmailContent,
-        part_content_type: &str,
-        content_disposition: &str,
-        content_id: Option<&str>,
-        is_attachment: bool,
+        headers: &[(String, String)],
+        idx: &HeaderIndex,
         decoded: DecodedContent,
+        depth: usize,
+        total_parts: &mut usize,
     ) -> Result<(), MimeError> {
+        let part_content_type = idx.content_type(headers);
+        let content_disposition = idx.disposition(headers);
+        let content_id = idx.content_id(headers);
+        let is_attachment =
+            Self::is_attachment_part(part_content_type, content_disposition, content_id);
         // A uuencode `begin <mode> <name>` frame IS an attachment to every MUA
         // that still supports it; the declared part classification must not be
         // able to talk us out of registering it.
-        let is_attachment = is_attachment || decoded.uuencode_filename.is_some();
+        let is_attachment =
+            is_attachment || decoded.uuencode_filename.is_some() || smime::is_cms(&decoded.data);
         if is_attachment {
             if content.attachments.len() >= MAX_ATTACHMENTS {
                 // Degrade instead of failing the whole message: keep the body
@@ -1214,6 +1240,12 @@ impl MimeParser {
                 return Ok(());
             }
 
+            let smime = smime::inspect(
+                &decoded.data,
+                &filename,
+                Self::extract_mime_type(part_content_type),
+            );
+            let smime_hash = smime.as_ref().map(|_| hash.clone());
             let content_base64 = Some(Self::encode_base64(&decoded.data));
 
             content.attachments.push(EmailAttachment {
@@ -1235,6 +1267,33 @@ impl MimeParser {
                         "hops"
                     }
                 );
+            }
+
+            if let (Some(payload), Some(container_hash)) = (smime, smime_hash) {
+                let status = match payload {
+                    SmimePayload::DetachedSignature => None,
+                    SmimePayload::Encrypted => Some(SmimeInspection::Encrypted),
+                    SmimePayload::Unreadable => Some(SmimeInspection::Unreadable),
+                    SmimePayload::SignedMime(inner) => {
+                        let parsed = if depth >= MAX_MULTIPART_DEPTH
+                            || *total_parts >= MAX_TOTAL_PARTS
+                        {
+                            content.truncated = true;
+                            false
+                        } else {
+                            *total_parts += 1;
+                            self.parse_signed_entity(content, inner.as_ref(), depth, total_parts)
+                        };
+                        Some(if parsed {
+                            SmimeInspection::Extracted
+                        } else {
+                            SmimeInspection::Unreadable
+                        })
+                    }
+                };
+                if let Some(status) = status {
+                    content.smime_parts.insert(container_hash, status);
+                }
             }
 
             // A uuencode frame can ride inside a text body; the prose around
@@ -1288,6 +1347,48 @@ impl MimeParser {
             Self::merge_body_part(content, BodyTarget::Html, html, decode_truncated, "html");
         }
         Ok(())
+    }
+
+    /// Project only the signed MIME entity into the inspection copy. Transport
+    /// headers and delivery bytes always belong to the original outer message.
+    fn parse_signed_entity(
+        &self,
+        content: &mut EmailContent,
+        inner: &[u8],
+        depth: usize,
+        total_parts: &mut usize,
+    ) -> bool {
+        if let Some(body) = inner
+            .strip_prefix(b"\r\n")
+            .or_else(|| inner.strip_prefix(b"\n"))
+        {
+            let (text, truncated) =
+                decode_charset(body, "text/plain", body_budget_remaining(content));
+            Self::merge_body_part(content, BodyTarget::Text, text, truncated, "plain");
+            return true;
+        }
+        let Ok((headers, body)) = self.split_headers_body(inner) else {
+            return false;
+        };
+        let separator = &inner[headers.len()..];
+        if !(separator.starts_with(b"\r\n\r\n") || separator.starts_with(b"\n\n"))
+            || !headers.contains(&b':')
+        {
+            return false;
+        }
+        let previous_attachments = content.attachments.len();
+        let previous_body_budget = body_budget_remaining(content);
+        if !self
+            .parse_multipart_part(content, inner, depth, total_parts)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        // The outer CMS is already an attachment. Only entities retained from
+        // this signed payload can satisfy the nonempty-body coverage check.
+        content.attachments.len() > previous_attachments
+            || body_budget_remaining(content) < previous_body_budget
+            || body.iter().all(u8::is_ascii_whitespace)
     }
 
     /// Whether a plain-text body actually starts an HTML document. Used to
@@ -1380,6 +1481,7 @@ impl MimeParser {
     ) {
         if decode_truncated {
             content.truncated = true;
+            content.decoded_body_truncated = true;
         }
         let existing_bytes = body_bytes(&content.body_text) + body_bytes(&content.body_html);
         let remaining = MAX_TOTAL_DECODED_BODY_BYTES.saturating_sub(existing_bytes);
@@ -1392,6 +1494,7 @@ impl MimeParser {
                 let (decoded, clipped) = truncate_char_boundary(&decoded, remaining);
                 if clipped {
                     content.truncated = true;
+                    content.decoded_body_truncated = true;
                     warn!(
                         limit_bytes = MAX_TOTAL_DECODED_BODY_BYTES,
                         "decoded body byte budget exhausted — clipping MIME body alternative"
@@ -1418,6 +1521,7 @@ impl MimeParser {
                 let (decoded, clipped) = truncate_char_boundary(&decoded, payload_budget);
                 if clipped || remaining < separator.len() {
                     content.truncated = true;
+                    content.decoded_body_truncated = true;
                     warn!(
                         limit_bytes = MAX_TOTAL_DECODED_BODY_BYTES,
                         "decoded body byte budget exhausted — clipping MIME body alternative"
@@ -1656,14 +1760,55 @@ impl MimeParser {
         None
     }
 
+    fn percent_decode_bytes(encoded: &str) -> Vec<u8> {
+        let bytes = encoded.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) =
+                    (Self::hex_value(bytes[i + 1]), Self::hex_value(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        out
+    }
+
     fn decode_extended_parameter(value: &str) -> Option<String> {
         let mut fields = value.splitn(3, '\'');
-        let _charset = fields.next()?;
+        let charset = fields.next()?.trim();
         let _language = fields.next()?;
         let encoded = fields.next()?;
-        urlencoding::decode(encoded)
-            .ok()
-            .map(|decoded| decoded.into_owned())
+        let raw_bytes = Self::percent_decode_bytes(encoded);
+        if charset.is_empty()
+            || charset.eq_ignore_ascii_case("utf-8")
+            || charset.eq_ignore_ascii_case("utf8")
+        {
+            match String::from_utf8(raw_bytes) {
+                Ok(decoded) => Some(decoded),
+                Err(err) => {
+                    let bytes = err.into_bytes();
+                    if let Some(gb) = Encoding::for_label(b"gb18030") {
+                        let (decoded, _, had_errors) = gb.decode(&bytes);
+                        if !had_errors {
+                            return Some(decoded.into_owned());
+                        }
+                    }
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                }
+            }
+        } else if let Some(encoding) = Encoding::for_label(charset.as_bytes()) {
+            let (decoded, _, _) = encoding.decode(&raw_bytes);
+            Some(decoded.into_owned())
+        } else {
+            String::from_utf8(raw_bytes).ok()
+        }
     }
 
     /// Extract MIME Type (ContainsParameter)
@@ -1677,14 +1822,15 @@ impl MimeParser {
 
     /// ParseTransmissionEncode (Use eq_ignore_ascii_case Avoid to_lowercase Allocate)
     fn parse_encoding(s: &str) -> TransferEncoding {
-        // Some MUAs accept obsolete comments or stray parameters after the
-        // transfer-encoding token. Parse the authoritative first token so the
+        // Some MUAs accept obsolete comments, quotes, or stray parameters after
+        // the transfer-encoding token. Parse the authoritative first token so the
         // detector decodes the same payload instead of scanning encoded text.
         let token = s
             .trim()
             .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ';' | '('))
             .next()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .trim_matches(|ch| matches!(ch, '"' | '\''));
         if token.eq_ignore_ascii_case("base64") {
             TransferEncoding::Base64
         } else if token.eq_ignore_ascii_case("quoted-printable") {
@@ -1767,9 +1913,13 @@ impl MimeParser {
 
         // ConnectTraverse data,hops AndInvalidcharacters (Medium Vec Allocate)
         for &byte in data {
-            // padding
+            // Reset bit accumulator on padding so concatenated Base64 chunks
+            // (which carry internal `=` terminators) decode cleanly instead of
+            // truncating the remaining attachment bytes.
             if byte == b'=' {
-                break;
+                buffer = 0;
+                bits = 0;
+                continue;
             }
 
             // hops characters (Judge filter + collect)
@@ -2748,6 +2898,7 @@ mod tests {
             content.truncated,
             "budget overflow must set the truncated flag"
         );
+        assert!(content.decoded_body_truncated);
         let retained = content.body_text.as_ref().map(|t| t.len()).unwrap_or(0)
             + content.body_html.as_ref().map(|h| h.len()).unwrap_or(0);
         assert!(
@@ -2770,7 +2921,7 @@ mod tests {
             false,
             "plain",
         );
-        assert!(content.truncated);
+        assert!(content.truncated && content.decoded_body_truncated);
         assert_eq!(
             content.body_text.as_ref().map(String::len),
             Some(MAX_TOTAL_DECODED_BODY_BYTES - 1)
@@ -2815,6 +2966,114 @@ mod tests {
             email.extend_from_slice(format!("--BOUND_{level}--\r\n").as_bytes());
         }
         email
+    }
+
+    #[test]
+    fn smime_signed_entity_enters_the_same_body_and_attachment_scans() {
+        let containers: &[&[u8]] = &[
+            include_bytes!("../tests/fixtures/smime/signed.der"),
+            include_bytes!("../tests/fixtures/smime/stream.ber"),
+        ];
+        for &signed in containers {
+            let mime = format!(
+                "Content-Type: application/x-pkcs7-mime\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                MimeParser::encode_base64(signed)
+            );
+            let parser = MimeParser::new();
+            for mail in [
+                mime.clone(),
+                format!(
+                    "Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\n{mime}\r\n--outer--\r\n"
+                ),
+            ] {
+                let content = parser.parse(mail.as_bytes()).unwrap();
+                assert!(!content.has_inspection_coverage_gap());
+                assert!(
+                    content
+                        .body_text
+                        .as_deref()
+                        .unwrap()
+                        .contains("Meeting notes")
+                );
+                assert_eq!(content.attachments.len(), 2);
+                assert_eq!(content.attachments[1].filename, "minutes.txt");
+                assert_eq!(
+                    content.attachments[1].hash,
+                    MimeParser::compute_hash(b"Monday")
+                );
+                assert_eq!(
+                    content.smime_parts.get(&MimeParser::compute_hash(signed)),
+                    Some(&SmimeInspection::Extracted)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smime_encrypted_and_unreadable_content_is_retained_with_a_reason() {
+        let encrypted = include_bytes!("../tests/fixtures/smime/encrypted.der");
+        let cases: &[(&str, &[u8], SmimeInspection)] = &[
+            (
+                "application/pkcs7-mime",
+                encrypted,
+                SmimeInspection::Encrypted,
+            ),
+            (
+                "application/octet-stream",
+                encrypted,
+                SmimeInspection::Encrypted,
+            ),
+            ("text/plain", encrypted, SmimeInspection::Encrypted),
+            ("application/x-pkcs7-mime", b"", SmimeInspection::Unreadable),
+        ];
+        for &(media, der, expected) in cases {
+            let mail = format!(
+                "Content-Type: {media}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                MimeParser::encode_base64(der)
+            );
+            let content = MimeParser::new().parse(mail.as_bytes()).unwrap();
+            assert!(content.has_inspection_coverage_gap());
+            assert!(!content.truncated);
+            assert_eq!(content.raw_mime.as_deref(), Some(mail.as_bytes()));
+            assert_eq!(
+                content.smime_parts.get(&MimeParser::compute_hash(der)),
+                Some(&expected)
+            );
+        }
+    }
+
+    #[test]
+    fn smime_signed_projection_accounts_for_its_own_entity() {
+        let parser = MimeParser::new();
+        let mut content = EmailContent {
+            body_text: Some("outer message".to_string()),
+            ..Default::default()
+        };
+        let mut parts = 0;
+        let empty_multipart =
+            b"Content-Type: multipart/mixed; boundary=minutes\r\n\r\n--minutes--\r\n";
+        assert!(!parser.parse_signed_entity(&mut content, empty_multipart, 0, &mut parts));
+        let empty_text = b"Content-Type: text/plain\r\n\r\n";
+        assert!(parser.parse_signed_entity(&mut content, empty_text, 0, &mut parts));
+    }
+
+    #[test]
+    fn smime_detached_signature_does_not_hide_the_visible_body() {
+        let signature = include_bytes!("../tests/fixtures/smime/detached.der");
+        let mail = format!(
+            "Content-Type: multipart/signed; boundary=signature\r\n\r\n--signature\r\nContent-Type: text/plain\r\n\r\nMeeting notes\r\n--signature\r\nContent-Type: application/pkcs7-signature\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--signature--\r\n",
+            MimeParser::encode_base64(signature)
+        );
+        let content = MimeParser::new().parse(mail.as_bytes()).unwrap();
+        assert!(!content.has_inspection_coverage_gap());
+        assert!(
+            content
+                .body_text
+                .as_deref()
+                .unwrap()
+                .contains("Meeting notes")
+        );
+        assert!(content.smime_parts.is_empty());
     }
 
     #[test]
@@ -4693,14 +4952,18 @@ SGVsbG8=\r\n\
         let parser = MimeParser::new();
         let mut content = EmailContent::new();
         let oversized = DecodedContent::plain(vec![0u8; MAX_ATTACHMENT_SAVE_SIZE + 1]);
+        let headers = vec![(
+            "Content-Type".into(),
+            "application/octet-stream; name=big.bin".into(),
+        )];
         parser
             .apply_decoded_part(
                 &mut content,
-                "application/octet-stream; name=\"big.bin\"",
-                "attachment; filename=\"big.bin\"",
-                None,
-                true,
+                &headers,
+                &HeaderIndex::build(&headers),
                 oversized,
+                0,
+                &mut 0,
             )
             .expect("oversized attachment must degrade, not fail");
 
@@ -4818,5 +5081,103 @@ SGVsbG8=\r\n\
                 .is_none_or(|body| body.trim().is_empty())
         );
         assert_eq!(content.raw_mime.as_deref(), Some(email.as_bytes()));
+    }
+
+    #[test]
+    fn lf_delimited_pdf_part_ignores_later_crlf_crlf_in_payload() {
+        let parser = MimeParser::new();
+        let pdf_bytes = b"%PDF-1.4\r\n\r\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        let pdf_b64 = MimeParser::encode_base64(pdf_bytes);
+        let mut email = Vec::new();
+        email.extend_from_slice(
+            b"From: sender@example.test\nTo: rcpt@example.test\nSubject: LF PDF\nContent-Type: multipart/mixed; boundary=\"B\"\n\n--B\nContent-Type: application/pdf; name=\"doc.pdf\"\nContent-Disposition: attachment; filename=\"doc.pdf\"\nContent-Transfer-Encoding: base64\n\n",
+        );
+        email.extend_from_slice(pdf_b64.as_bytes());
+        email.extend_from_slice(b"\n--B--\n");
+
+        let content = parser.parse(&email).unwrap();
+        assert_eq!(content.attachments.len(), 1);
+        assert_eq!(content.attachments[0].filename, "doc.pdf");
+        assert_eq!(content.attachments[0].size, pdf_bytes.len());
+        let decoded = MimeParser::decode_base64(
+            content.attachments[0]
+                .content_base64
+                .as_deref()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(decoded, pdf_bytes);
+    }
+
+    #[test]
+    fn quoted_base64_transfer_encoding_decodes_pdf_attachment() {
+        assert_eq!(
+            MimeParser::parse_encoding("\"base64\""),
+            TransferEncoding::Base64
+        );
+        assert_eq!(
+            MimeParser::parse_encoding("'base64'"),
+            TransferEncoding::Base64
+        );
+
+        let parser = MimeParser::new();
+        let pdf_bytes = b"%PDF-1.7\n%quoted\n%%EOF\n";
+        let pdf_b64 = MimeParser::encode_base64(pdf_bytes);
+        let email = format!(
+            "From: a@example.test\r\nTo: b@example.test\r\nSubject: Quoted CTE\r\nContent-Type: application/pdf; name=\"q.pdf\"\r\nContent-Disposition: attachment; filename=\"q.pdf\"\r\nContent-Transfer-Encoding: \"base64\"\r\n\r\n{pdf_b64}\r\n"
+        );
+        let content = parser.parse(email.as_bytes()).unwrap();
+        assert_eq!(content.attachments.len(), 1);
+        let decoded = MimeParser::decode_base64(
+            content.attachments[0]
+                .content_base64
+                .as_deref()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(decoded, pdf_bytes);
+    }
+
+    #[test]
+    fn concatenated_base64_chunks_with_padding_decode_completely() {
+        let part1 = MimeParser::encode_base64(b"%PDF-1.4\n1");
+        let part2 = MimeParser::encode_base64(b" 0 obj\n%%EOF\n");
+        let combined = format!("{part1}\r\n{part2}");
+        let decoded = MimeParser::decode_base64(combined.as_bytes()).unwrap();
+        assert_eq!(decoded, b"%PDF-1.4\n1 0 obj\n%%EOF\n");
+    }
+
+    #[test]
+    fn multipart_binary_pdf_strips_boundary_preceding_crlf() {
+        let parser = MimeParser::new();
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF";
+        let mut email = Vec::new();
+        email.extend_from_slice(
+            b"From: a@example.test\r\nTo: b@example.test\r\nSubject: Binary PDF\r\nContent-Type: multipart/mixed; boundary=\"BIN\"\r\n\r\n--BIN\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"raw.pdf\"\r\nContent-Transfer-Encoding: binary\r\n\r\n",
+        );
+        email.extend_from_slice(pdf_bytes);
+        email.extend_from_slice(b"\r\n--BIN--\r\n");
+
+        let content = parser.parse(&email).unwrap();
+        assert_eq!(content.attachments.len(), 1);
+        let decoded = MimeParser::decode_base64(
+            content.attachments[0]
+                .content_base64
+                .as_deref()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(decoded, pdf_bytes);
+    }
+
+    #[test]
+    fn rfc2231_gbk_extended_filename_preserves_chinese_pdf_name() {
+        // "报价单.pdf" in GBK: 报=B1A8 价=BCDB 单=B5A5
+        let header = "attachment; filename*=gbk''%B1%A8%BC%DB%B5%A5.pdf";
+        let filename = MimeParser::extract_filename(header).expect("GBK RFC 2231 filename");
+        assert_eq!(filename, "报价单.pdf");
     }
 }

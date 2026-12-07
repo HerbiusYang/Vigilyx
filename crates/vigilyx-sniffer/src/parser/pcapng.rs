@@ -20,12 +20,7 @@ pub enum ByteOrder {
 }
 
 /// Parse ofdatapacketInfo
-#[allow(dead_code)]
 pub struct Pcapngpacket {
-    /// timestamp Highbit ()
-    pub timestamp_high: u32,
-    /// timestamp Lowbit ()
-    pub timestamp_low: u32,
     /// datapacket data
     pub data: Vec<u8>,
 }
@@ -33,8 +28,6 @@ pub struct Pcapngpacket {
 /// pcapng Add Parsehandler
 pub struct PcapngParser {
     byte_order: ByteOrder,
-    link_type: u16,
-    initialized: bool,
 }
 
 impl PcapngParser {
@@ -42,21 +35,7 @@ impl PcapngParser {
     pub fn new() -> Self {
         Self {
             byte_order: ByteOrder::LittleEndian,
-            link_type: 0,
-            initialized: false,
         }
-    }
-
-    /// whetheralreadyinitialize (alreadyParse SHB)
-    #[allow(dead_code)]
-    pub fn is_initialized(&self) -> bool {
-        self.initialized
-    }
-
-    /// GetlinkType
-    #[allow(dead_code)]
-    pub fn link_type(&self) -> u16 {
-        self.link_type
     }
 
     /// FromByteArrayreadGet u32
@@ -155,7 +134,6 @@ impl PcapngParser {
         };
 
         let block_total_len = self.read_u32(&data[4..]) as usize;
-        self.initialized = true;
 
         debug!(
             "pcapng SHB: byte_order={:?}, block_len={}",
@@ -167,14 +145,14 @@ impl PcapngParser {
     }
 
     /// Parse Interface Description Block (IDB) - GetlinkType
-    fn parse_idb(&mut self, data: &[u8]) {
+    fn parse_idb(&self, data: &[u8]) {
         // IDB: 4(type) + 4(len) + 2(link_type) + 2(reserved) + 4(snap_len) +...
         if data.len() < 16 {
             return;
         }
 
-        self.link_type = self.read_u16(&data[8..]);
-        debug!("pcapng IDB: link_type={} (1=Ethernet)", self.link_type);
+        let link_type = self.read_u16(&data[8..]);
+        debug!("pcapng IDB: link_type={} (1=Ethernet)", link_type);
     }
 
     /// Parse Enhanced packet Block (EPB) - Extractdatapacket
@@ -184,8 +162,6 @@ impl PcapngParser {
             return None;
         }
 
-        let ts_high = self.read_u32(&data[12..]);
-        let ts_low = self.read_u32(&data[16..]);
         let captured_len = self.read_u32(&data[20..]) as usize;
 
         // dataFrom 28 Start
@@ -200,8 +176,6 @@ impl PcapngParser {
         }
 
         Some(Pcapngpacket {
-            timestamp_high: ts_high,
-            timestamp_low: ts_low,
             data: data[packet_start..packet_start + captured_len].to_vec(),
         })
     }

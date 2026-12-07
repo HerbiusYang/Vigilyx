@@ -729,6 +729,8 @@ mod tests {
             is_encrypted: false,
             truncated: false,
             dropped_attachments: 0,
+            smime_parts: Default::default(),
+            decoded_body_truncated: false,
             links_truncated: false,
             link_index: std::collections::HashSet::new(),
             smtp_dialog: vec![],

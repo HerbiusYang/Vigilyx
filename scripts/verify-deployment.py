@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only deployment checks for effective PostgreSQL settings and Stream lag."""
+"""Read-only checks for PostgreSQL settings and the selected data plane."""
 
 import argparse
 import json
@@ -104,6 +104,27 @@ def wait_for_streams(env_file, timeout, interval, max_lag):
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
 
 
+def wait_for_mta(timeout, interval):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            state = json.loads(run([
+                "docker", "inspect", "--format", "{{json .State}}", "vigilyx-mta",
+            ]))
+            process = state.get("Status", "unknown")
+            health = (state.get("Health") or {}).get("Status", "missing")
+            if process == "running" and health == "healthy":
+                return {"process": process, "health": health}
+            last_state = f"process={process}, health={health}"
+        except (RuntimeError, subprocess.TimeoutExpired, ValueError):
+            last_state = "container state unavailable"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"MTA SMTP/SMTPS listeners did not become healthy within {timeout}s ({last_state})")
+        time.sleep(min(interval, remaining))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("mirror", "mta"), required=True)
@@ -116,6 +137,8 @@ def main():
     report = {"postgres_settings": postgres_settings()}
     if args.mode == "mirror":
         report["streams"] = wait_for_streams("deploy/docker/.env", args.timeout, args.interval, args.max_lag)
+    else:
+        report["mta"] = wait_for_mta(args.timeout, args.interval)
     print(json.dumps(report), flush=True)
 
 

@@ -12,4 +12,4 @@ Package layout:
 - safety_policy.py and visual_ocr.py: input safeguards and image analysis
 """
 
-__version__ = "0.9.4"
+__version__ = "0.9.5"

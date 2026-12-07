@@ -19,6 +19,7 @@ pub async fn store_quarantine(
     store_quarantine_id(
         db,
         session_id,
+        None,
         mail_from,
         rcpt_to,
         subject,
@@ -36,6 +37,7 @@ pub async fn store_quarantine(
 pub async fn store_quarantine_id(
     db: &VigilDb,
     session_id: &Uuid,
+    verdict_id: Option<&Uuid>,
     mail_from: Option<&str>,
     rcpt_to: &[String],
     subject: Option<&str>,
@@ -47,7 +49,7 @@ pub async fn store_quarantine_id(
 ) -> Option<String> {
     let req = QuarantineStoreRequest {
         session_id,
-        verdict_id: None,
+        verdict_id,
         mail_from,
         rcpt_to,
         subject,

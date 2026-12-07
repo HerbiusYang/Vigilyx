@@ -24,7 +24,6 @@ export default function DataSecuritySettings() {
   const [dsHttpPorts, setDsHttpPorts] = useState<number[]>([80, 443, 8080])
   const [dsNewServer, setDsNewServer] = useState('')
   const [dsNewPort, setDsNewPort] = useState('')
-  const [dsSaving, setDsSaving] = useState(false)
   const [dsSaved, setDsSaved] = useState(false)
   const [dsError, setDsError] = useState<string | null>(null)
   const [dsLoaded, setDsLoaded] = useState(false)
@@ -54,7 +53,6 @@ export default function DataSecuritySettings() {
     if (!dsLoaded) return // Skip the initial load
     if (dsAutoSaveTimer.current) clearTimeout(dsAutoSaveTimer.current)
     dsAutoSaveTimer.current = setTimeout(async () => {
-      setDsSaving(true)
       setDsError(null)
       try {
         const res = await apiFetch('/api/config/sniffer', {
@@ -71,14 +69,11 @@ export default function DataSecuritySettings() {
         }
       } catch (e: unknown) {
         setDsError(e instanceof Error ? e.message : t('settings.dataSecurity.requestFailed'))
-      } finally { setDsSaving(false) }
+      }
     }, 1500)
     return () => { if (dsAutoSaveTimer.current) clearTimeout(dsAutoSaveTimer.current) }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dsWebmailServers, dsHttpPorts])
-
-  // Suppress unused variable warnings — state is used for UI feedback
-  void dsSaving
 
   return (
     <div className="s-section-content">

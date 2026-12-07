@@ -3,13 +3,12 @@
 //! disable it with that key without editing the legacy `enabled` scalar.
 
 use serde::Deserialize;
-use std::sync::Arc;
 
 use super::compiled::CompiledSemanticData;
 use super::guards::{clause_content, contains};
 
 #[derive(Deserialize)]
-struct ConstructionPolicy {
+pub(super) struct ConstructionPolicy {
     enabled: bool,
     /// Additive activation flag. Persisted seeds keep their stored scalar
     /// `enabled` value, so a newer binary activates Stage B through this key.
@@ -159,9 +158,9 @@ pub(super) struct ConstructionCue {
     pub(super) third_party_obligation: bool,
 }
 
-fn construction_policy(data: &CompiledSemanticData) -> Arc<Result<ConstructionPolicy, String>> {
-    data.cached("semantic_request_construction_policy_v1", |registry| {
-        let value = registry
+fn construction_policy(data: &CompiledSemanticData) -> &Result<ConstructionPolicy, String> {
+    data.construction_policy.get_or_init(|| {
+        let value = data
             .get_structured("semantic_request_construction_policy_v1")
             .ok_or_else(|| "semantic request construction policy is missing".to_string())?;
         let policy: ConstructionPolicy =
@@ -172,7 +171,7 @@ fn construction_policy(data: &CompiledSemanticData) -> Arc<Result<ConstructionPo
             && (policy.query_markers.is_empty()
                 || policy.query_recipient_markers.is_empty()
                 || policy.sensitive_objects.is_empty()
-                || !registry.contains("semantic_action_markers_v1", &policy.implicit_return_action))
+                || !data.contains("semantic_action_markers_v1", &policy.implicit_return_action))
         {
             return Err("semantic request construction policy has invalid query roles".to_string());
         }
@@ -215,7 +214,7 @@ fn construction_policy(data: &CompiledSemanticData) -> Arc<Result<ConstructionPo
 }
 
 pub(super) fn construction_policy_coverage_reason(data: &CompiledSemanticData) -> Option<String> {
-    construction_policy(data).as_ref().as_ref().err().cloned()
+    construction_policy(data).as_ref().err().cloned()
 }
 
 /// A sentence-final request tag scopes the preceding coordinated actions;

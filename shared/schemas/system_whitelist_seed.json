@@ -136,7 +136,53 @@
       "amazonaws.cn",
       "email.amazonaws.cn",
       "amazoncloud.cn",
-      "mail.amazoncloud.cn"
+      "mail.amazoncloud.cn",
+      "citics.com",
+      "csc.com.cn",
+      "crctrust.com",
+      "gtht.com",
+      "tg.gtht.com",
+      "gtjas.com",
+      "hundsun.com",
+      "hundsun.cn",
+      "rep.hundsun.cn",
+      "hs.net",
+      "gildata.com",
+      "cupdata.com",
+      "bankalliance.com.cn",
+      "xwfintech.com",
+      "crcmir.org.cn",
+      "amac.org.cn",
+      "cfca.com.cn",
+      "allinpay.com",
+      "dbs.com",
+      "kpmg.com",
+      "pingan.com",
+      "pingan.com.cn",
+      "service.pingan.com",
+      "sumscope.com",
+      "qb.sumscope.com",
+      "520fund.com.cn",
+      "notice.520fund.com.cn",
+      "msxf.com",
+      "cycfc.com",
+      "lexisnexisrisk.com",
+      "51fapiao.cloud",
+      "chaitin.cn",
+      "chaitin.com",
+      "product-support.chaitin.com",
+      "venusgroup.com.cn",
+      "chinasofti.com",
+      "360shuke.net",
+      "grgbanking.com",
+      "landray.com.cn",
+      "yunify.com",
+      "ehicar.cn",
+      "1hai.cn",
+      "qichacha.net",
+      "mail.qichacha.cn",
+      "bounce.mailing.swift.com",
+      "accountprotection.microsoft.com"
     ]
   },
   "url_trusted": {
@@ -187,13 +233,31 @@
       "amazonaws.cn",
       "email.amazonaws.cn",
       "amazoncloud.cn",
-      "mail.amazoncloud.cn"
+      "mail.amazoncloud.cn",
+      "citics.com",
+      "gtht.com",
+      "hundsun.com",
+      "hundsun.cn",
+      "pingan.com",
+      "pingan.com.cn",
+      "swift.com",
+      "mailing.swift.com",
+      "chaitin.com",
+      "chaitin.cn",
+      "wind.com.cn",
+      "sumscope.com",
+      "51fapiao.cloud"
     ]
   },
   "malicious_domains": {
     "description": "Known malicious/phishing domains. Inserted as ioc_type=domain, source=system, verdict=malicious, context=system_malicious. ON CONFLICT updates verdict and confidence to ensure known-bad entries are not weakened.",
     "items": [
-      {"indicator": "icloud.com.cn", "confidence": 0.95, "attack_type": "phishing", "description": "Fake iCloud domain used in Japanese-language phishing campaigns targeting Chinese enterprises"}
+      {
+        "indicator": "icloud.com.cn",
+        "confidence": 0.95,
+        "attack_type": "phishing",
+        "description": "Fake iCloud domain used in Japanese-language phishing campaigns targeting Chinese enterprises"
+      }
     ]
   }
 }

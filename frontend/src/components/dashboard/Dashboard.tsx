@@ -551,10 +551,12 @@ function deliveryRiskItemComparison(item: DeliveryRiskDetailItem): Exclude<Deliv
 function DeliveryRiskDetailsDialog({
   selection,
   snapshotAt,
+  windowScope,
   onClose,
 }: {
   selection: DeliveryRiskSelection
   snapshotAt: string
+  windowScope: 'all_history' | '30d' | '7d' | '24h'
   onClose: () => void
 }) {
   const { t } = useTranslation()
@@ -581,6 +583,7 @@ function DeliveryRiskDetailsDialog({
         offset: String(offset),
       })
       if (selection.serverIp) params.set('server_ip', selection.serverIp)
+      if (windowScope !== 'all_history') params.set('window', windowScope)
       const response = await apiFetch(`/api/security/delivery-risk/details?${params.toString()}`, {
         signal: controller.signal,
       })
@@ -599,7 +602,7 @@ function DeliveryRiskDetailsDialog({
         setLoadingMore(false)
       }
     }
-  }, [selection, snapshotAt, t])
+  }, [selection, snapshotAt, windowScope, t])
 
   useEffect(() => {
     setItems([])
@@ -628,6 +631,7 @@ function DeliveryRiskDetailsDialog({
       case 'explicit_rejection': return t('dashboard.deliveryRiskEvidenceExplicit')
       case 'path_termination': return t('dashboard.deliveryRiskEvidenceInferred')
       case 'terminal_delivery': return t('dashboard.deliveryRiskEvidenceTerminal')
+      case 'terminal_rcpt_rejected': return t('dashboard.deliveryRiskEvidenceTerminalRcptRejected')
       case 'forwarded': return t('dashboard.deliveryRiskEvidenceForwarded')
       case 'unconfirmed': return t('dashboard.deliveryRiskEvidenceUnconfirmed')
       case 'reused_hop': return t('dashboard.deliveryRiskEvidenceReused')
@@ -763,14 +767,40 @@ function DeliveryRiskDetailsDialog({
   )
 }
 
-export const DeliveryRiskCard = React.memo(function DeliveryRiskCard({ secStats, unavailable }: { secStats: SecurityStats | null; unavailable: boolean }) {
+const SUPPORTED_DELIVERY_SCOPES = new Set(['all_history', '30d', '7d', '24h'])
+
+export const DeliveryRiskCard = React.memo(function DeliveryRiskCard({
+  secStats,
+  unavailable,
+  selectedWindow = 'all_history',
+  onWindowChange,
+}: {
+  secStats: SecurityStats | null
+  unavailable: boolean
+  selectedWindow?: 'all_history' | '30d' | '7d' | '24h'
+  onWindowChange?: (window: 'all_history' | '30d' | '7d' | '24h') => void
+}) {
   const { t } = useTranslation()
   const [selection, setSelection] = useState<DeliveryRiskSelection | null>(null)
   const returnFocusRef = useRef<HTMLElement | null>(null)
-  const nodeComparisons = secStats?.delivery_stats_scope === 'all_history'
-    ? secStats.delivery_node_comparisons ?? []
+  const hasSupportedScope = secStats?.delivery_stats_scope != null
+    && SUPPORTED_DELIVERY_SCOPES.has(secStats.delivery_stats_scope)
+  const activeScope: 'all_history' | '30d' | '7d' | '24h' = hasSupportedScope
+    ? (secStats!.delivery_stats_scope as 'all_history' | '30d' | '7d' | '24h')
+    : selectedWindow
+  const nodeComparisons = hasSupportedScope
+    ? secStats?.delivery_node_comparisons ?? []
     : []
   const snapshotAt = secStats?.delivery_stats_as_of ?? ''
+
+  const scopeLabel = (scope: 'all_history' | '30d' | '7d' | '24h') => {
+    switch (scope) {
+      case '30d': return t('dashboard.deliveryRiskWindow30d')
+      case '7d': return t('dashboard.deliveryRiskWindow7d')
+      case '24h': return t('dashboard.deliveryRiskWindow24h')
+      default: return t('dashboard.deliveryRiskWindow')
+    }
+  }
 
   const showDetails = useCallback((nextSelection: DeliveryRiskSelection) => {
     if (snapshotAt) {
@@ -798,7 +828,24 @@ export const DeliveryRiskCard = React.memo(function DeliveryRiskCard({ secStats,
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 7h16"/><path d="M4 12h10"/><path d="M4 17h7"/><path d="m17 14 3 3-3 3"/><path d="M20 17h-6"/></svg>
           </span>
           <h3 className="db-section-title">{t('dashboard.deliveryRiskTitle')}</h3>
-          <span className="db-section-subtitle">{t('dashboard.deliveryRiskWindow')}</span>
+          {onWindowChange ? (
+            <select
+              className="db-delivery-risk-window-select"
+              aria-label={t('dashboard.deliveryRiskWindowSelectLabel')}
+              value={selectedWindow}
+              onChange={event => {
+                setSelection(null)
+                onWindowChange(event.target.value as 'all_history' | '30d' | '7d' | '24h')
+              }}
+            >
+              <option value="all_history">{t('dashboard.deliveryRiskWindow')}</option>
+              <option value="30d">{t('dashboard.deliveryRiskWindow30d')}</option>
+              <option value="7d">{t('dashboard.deliveryRiskWindow7d')}</option>
+              <option value="24h">{t('dashboard.deliveryRiskWindow24h')}</option>
+            </select>
+          ) : (
+            <span className="db-section-subtitle">{scopeLabel(activeScope)}</span>
+          )}
         </div>
       </header>
 
@@ -988,6 +1035,7 @@ export const DeliveryRiskCard = React.memo(function DeliveryRiskCard({ secStats,
         <DeliveryRiskDetailsDialog
           selection={selection}
           snapshotAt={snapshotAt}
+          windowScope={activeScope}
           onClose={closeDetails}
         />
       )}
@@ -1075,11 +1123,15 @@ function useDashboardRefresh(callback: () => void, delayMs = 5000) {
 const SecurityHeroContainer = React.memo(function SecurityHeroContainer() {
   const [secStats, setSecStats] = useState<SecurityStats | null>(null)
   const [secStatsUnavailable, setSecStatsUnavailable] = useState(false)
+  const [deliveryWindow, setDeliveryWindow] = useState<'all_history' | '30d' | '7d' | '24h'>('all_history')
   const secStatsSigRef = useRef('')
 
   const fetchSecurityStats = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/security/stats')
+      const endpoint = deliveryWindow === 'all_history'
+        ? '/api/security/stats'
+        : `/api/security/stats?window=${deliveryWindow}`
+      const res = await apiFetch(endpoint)
       const data: ApiResponse<SecurityStats> = await res.json()
       if (data.success && data.data) {
         setSecStatsUnavailable(false)
@@ -1101,6 +1153,7 @@ const SecurityHeroContainer = React.memo(function SecurityHeroContainer() {
           dangerous_forwarded_rate: data.data.dangerous_forwarded_rate,
           delivery_node_comparisons: data.data.delivery_node_comparisons,
           terminal_mail_servers: data.data.terminal_mail_servers,
+          delivery_stats_scope: data.data.delivery_stats_scope,
         })
         if (nextSig !== secStatsSigRef.current) {
           secStatsSigRef.current = nextSig
@@ -1114,7 +1167,7 @@ const SecurityHeroContainer = React.memo(function SecurityHeroContainer() {
     } catch {
       setSecStatsUnavailable(true)
     }
-  }, [])
+  }, [deliveryWindow])
 
   useEffect(() => {
     void fetchSecurityStats()
@@ -1125,7 +1178,12 @@ const SecurityHeroContainer = React.memo(function SecurityHeroContainer() {
   return (
     <>
       <SecurityHeroCard secStats={secStats} unavailable={secStatsUnavailable} />
-      <DeliveryRiskCard secStats={secStats} unavailable={secStatsUnavailable} />
+      <DeliveryRiskCard
+        secStats={secStats}
+        unavailable={secStatsUnavailable}
+        selectedWindow={deliveryWindow}
+        onWindowChange={setDeliveryWindow}
+      />
     </>
   )
 })

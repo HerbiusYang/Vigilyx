@@ -211,15 +211,18 @@ impl fmt::Display for TcpPendingSegmentsDiag {
 pub struct TcpHalfStream {
     /// Segments ordered by sequence number
     segments: BTreeMap<u32, TcpSegment>,
-    /// Earliest sequence number seen
+    /// Earliest sequence number in the current reassembly window
     first_seq: Option<u32>,
     /// Next expected sequence number (end of reassembled data)
     next_seq: Option<u32>,
     /// Sequence number of the first byte in `reassembled`
     reassembled_start_seq: Option<u32>,
+    /// Bytes before this sequence have already been consumed at an SMTP boundary.
+    retired_before: Option<u32>,
     /// Reassembled contiguous data
     reassembled: BytesMut,
-    /// Total received bytes
+    /// Bytes charged for pending/reassembled data and any consumed prefix
+    /// still held by the application parser.
     pub total_bytes: usize,
     /// Packet count
     packet_count: usize,
@@ -246,6 +249,7 @@ impl TcpHalfStream {
             first_seq: None,
             next_seq: None,
             reassembled_start_seq: None,
+            retired_before: None,
             reassembled: BytesMut::new(),
             total_bytes: 0,
             packet_count: 0,
@@ -287,8 +291,68 @@ impl TcpHalfStream {
         Ok(())
     }
 
+    /// Visit buffered segments before a sequence number, nearest first across wraparound.
+    fn pending_before(&self, start: u32) -> impl Iterator<Item = (&u32, &TcpSegment)> {
+        self.segments
+            .range(..start)
+            .rev()
+            .chain(self.segments.range(start..).rev())
+            .take_while(move |&(&seq, _)| seq_lt(seq, start))
+    }
+
+    /// Join a prefix only after its bytes reach the existing stream. A newly
+    /// arrived bridge can unlock earlier segments that were waiting behind a gap.
+    fn prepend_contiguous(
+        &mut self,
+        old_start: u32,
+        seq: u32,
+        prefix: &[u8],
+        new_tail_len: usize,
+    ) -> Result<(), StreamError> {
+        let mut start = seq;
+        for (&pending_seq, pending) in self.pending_before(old_start) {
+            let end = pending_seq.wrapping_add(pending.data.len() as u32);
+            if seq_lt(pending_seq, start) && seq_ge(end, start) {
+                start = pending_seq;
+            }
+        }
+        let prefix_len = old_start.wrapping_sub(start) as usize;
+        let mut buffered_len = 0;
+        let covered: Vec<_> = self
+            .pending_before(old_start)
+            .take_while(|&(&pending_seq, _)| seq_ge(pending_seq, start))
+            .map(|(&pending_seq, pending)| {
+                buffered_len += pending.data.len();
+                pending_seq
+            })
+            .collect();
+        // Queued bytes already hold a reservation. Charge only the net growth
+        // for both edges, before changing the assembled stream or removing keys.
+        let retained_len = prefix_len + new_tail_len;
+        self.reserve_bytes(retained_len.saturating_sub(buffered_len))?;
+        let mut merged = BytesMut::with_capacity(retained_len + self.reassembled.len());
+        merged.resize(prefix_len - prefix.len(), 0);
+        merged.extend_from_slice(prefix);
+        for key in covered {
+            let pending = self.segments.remove(&key).expect("queued prefix exists");
+            let offset = key.wrapping_sub(start) as usize;
+            let end = (offset + pending.data.len()).min(prefix_len);
+            merged[offset..end].copy_from_slice(&pending.data[..end - offset]);
+        }
+        merged.extend_from_slice(&self.reassembled);
+        self.reassembled = merged;
+        self.reassembled_start_seq = Some(start);
+        self.prepend_shift += prefix_len;
+        let duplicate_bytes = buffered_len.saturating_sub(retained_len);
+        if duplicate_bytes != 0 {
+            self.total_bytes -= duplicate_bytes;
+            self.budget.release(duplicate_bytes);
+        }
+        Ok(())
+    }
+
     /// AdddataSegment
-    pub fn add_segment(&mut self, segment: TcpSegment) -> Result<(), StreamError> {
+    pub fn add_segment(&mut self, mut segment: TcpSegment) -> Result<(), StreamError> {
         if self.packet_count >= MAX_PACKETS_PER_STREAM {
             warn!(
                 "TCP Stream超出packet数limit: {} >= {}",
@@ -315,42 +379,27 @@ impl TcpHalfStream {
             return Ok(());
         }
 
+        if let Some(floor) = self.retired_before
+            && seq_lt(segment.seq, floor)
+        {
+            let retired = floor.wrapping_sub(segment.seq) as usize;
+            if retired >= segment.data.len() {
+                return Ok(());
+            }
+            segment.seq = floor;
+            segment.data = segment.data.slice(retired..);
+        }
+
         // SegmentofEndSequenceNumber
         let seg_start = segment.seq;
         let seg_end = seg_start.wrapping_add(segment.data.len() as u32);
 
-        // Update first_seq (GetReceivedof smallSequenceNumber)
-        match self.first_seq {
-            None => {
-                debug!(
-                    "TCP Streaminitialize: 首packet seq={}, len={}",
-                    seg_start,
-                    segment.data.len()
-                );
-                self.first_seq = Some(seg_start);
-                self.next_seq = Some(seg_start);
-            }
-            Some(current_first) => {
-                if seq_lt(seg_start, current_first) {
-                    debug!(
-                        "TCP StreamUpdate起始点: first_seq {} -> {} (Received更早ofpacket)",
-                        current_first, seg_start
-                    );
-                    self.first_seq = Some(seg_start);
-                    // if not Startreassemble, Update next_seq
-                    if self.reassembled.is_empty() {
-                        self.next_seq = Some(seg_start);
-                    }
-                }
-            }
-        }
-
-        // SAFETY: first_seq is set in push_data() on the first SYN packet.
-        // If we reach here without a SYN, skip the packet gracefully.
-        let first_seq = match self.first_seq {
-            Some(s) => s,
-            None => return Ok(()),
-        };
+        // Publish a new earliest sequence only after retaining its bytes. A
+        // rejected reservation must not create a fictitious pending prefix.
+        let first_seq = self
+            .first_seq
+            .filter(|&first| !seq_lt(seg_start, first))
+            .unwrap_or(seg_start);
         let next_seq = self.next_seq.unwrap_or(first_seq);
 
         // Use ofSequence number comparison (Process)
@@ -363,101 +412,49 @@ impl TcpHalfStream {
             return Ok(());
         }
 
-        // FIX #1: Out-of-order first packet handling.
-        // Only skip as duplicate if the segment is fully within the reassembled range.
-        // Segments arriving BEFORE reassembled_start_seq contain data that was missed
-        // due to worker thread race (later packet won DashMap lock first).
-        if !self.reassembled.is_empty() && seq_le(seg_end, next_seq) {
-            if let Some(rstart) = self.reassembled_start_seq {
-                if seq_ge(seg_start, rstart) {
-                    // Truly within already-reassembled range -> duplicate
-                    return Ok(());
-                }
-                // Segment predates reassembly start -> late-arriving early packet.
-                // Prepend the non-overlapping portion to reassembled buffer.
-                let prepend_end = if seq_lt(seg_end, rstart) {
-                    seg_end
-                } else {
-                    rstart
-                };
-                let prepend_len = prepend_end.wrapping_sub(seg_start) as usize;
-                if prepend_len > 0 && prepend_len <= segment.data.len() {
-                    self.reserve_bytes(prepend_len)?;
-                    let prepend_data = &segment.data[..prepend_len];
-                    let mut new_buf =
-                        BytesMut::with_capacity(prepend_data.len() + self.reassembled.len());
-                    new_buf.extend_from_slice(prepend_data);
-                    new_buf.extend_from_slice(&self.reassembled);
-                    self.reassembled = new_buf;
-                    self.reassembled_start_seq = Some(seg_start);
-                    self.prepend_shift += prepend_len;
-                    debug!(
-                        "Prepended {} bytes (seq={}) before reassembly start",
-                        prepend_len, seg_start
-                    );
-                }
-                return Ok(());
-            }
+        // A retransmit can span both ends of the bytes already assembled.
+        // Keep previously observed overlapping bytes and retain each new edge.
+        let earlier = self
+            .reassembled_start_seq
+            .filter(|&start| !self.reassembled.is_empty() && seq_lt(seg_start, start));
+        // A disconnected prefix stays in the same pending map as out-of-order
+        // tails. It must not shift the parser's offset across missing bytes.
+        let disconnected = earlier.is_some_and(|start| seq_lt(seg_end, start));
+        let prefix = earlier.filter(|_| !disconnected);
+        let skip = if !disconnected && !self.reassembled.is_empty() && seq_lt(seg_start, next_seq) {
+            (next_seq.wrapping_sub(seg_start) as usize).min(segment.data.len())
+        } else {
+            0
+        };
+        if skip == segment.data.len() && prefix.is_none() {
             return Ok(());
         }
 
-        // if Segment alreadyProcessDistrict,onlykeepNewdata
-        let effective_start;
-        let effective_data;
-        if !self.reassembled.is_empty() && seq_lt(seg_start, next_seq) {
-            // SegmentofStart next_seq first,Need/Require (Whenalready reassembledata)
-            let skip = next_seq.wrapping_sub(seg_start) as usize;
-            if skip >= segment.data.len() {
-                // Segmentall data
-                debug!(
-                    "hops完全重叠packet: seq={}, len={}, next_seq={}",
-                    seg_start,
-                    segment.data.len(),
-                    next_seq
-                );
-                return Ok(());
-            }
-            effective_start = next_seq;
-            effective_data = segment.data.slice(skip..);
-            debug!(
-                "部分重叠packet裁剪: 原始 seq={} len={}, 裁剪后 seq={} len={}",
-                seg_start,
-                segment.data.len(),
-                effective_start,
-                effective_data.len()
-            );
-        } else {
-            effective_start = seg_start;
-            // Bytes::slice(..) is O(1) - just increments refcount, no memcpy
-            effective_data = segment.data.slice(..);
-        }
-
-        debug!(
-            "TCP 添AddSegment: seq={} len={} total_bytes={} packet_count={} next_seq={}",
-            effective_start,
-            effective_data.len(),
-            self.total_bytes,
-            self.packet_count,
-            next_seq
-        );
-
-        // Checkwhetheralreadystored SameSequenceNumberofSegment (Process)
+        let effective_start = seg_start.wrapping_add(skip as u32);
+        let effective_data = segment.data.slice(skip..);
         let existing_len = self
             .segments
             .get(&effective_start)
-            .map(|existing| existing.data.len());
-        if existing_len.is_some_and(|len| len >= effective_data.len()) {
-            // already long waitofSegment,hops
-            debug!("hops较shortof重传packet: seq={}", effective_start);
+            .map_or(0, |existing| existing.data.len());
+        let new_tail_len = effective_data.len().saturating_sub(existing_len);
+
+        // Reserve both edges atomically so a budget failure cannot publish a
+        // prefix while losing the suffix of the same observed segment.
+        if let Some(old_start) = prefix {
+            let prefix_len = old_start.wrapping_sub(seg_start) as usize;
+            self.prepend_contiguous(
+                old_start,
+                seg_start,
+                &segment.data[..prefix_len],
+                new_tail_len,
+            )?;
+        } else {
+            self.reserve_bytes(new_tail_len)?;
+        }
+        self.first_seq = Some(first_seq);
+        if new_tail_len == 0 {
             return Ok(());
         }
-
-        // Account only bytes that are genuinely retained. A longer retransmit at the
-        // same sequence replaces the old segment and reserves only the size delta.
-        let retained_bytes = effective_data
-            .len()
-            .saturating_sub(existing_len.unwrap_or(0));
-        self.reserve_bytes(retained_bytes)?;
         self.packet_count += 1;
 
         // UseValiddataCreateNewSegment
@@ -527,102 +524,65 @@ impl TcpHalfStream {
             self.reassembled_start_seq = Some(expected_seq);
         }
 
-        // reassembleofSegment
-        let mut to_remove = Vec::new();
+        let assembled_start = self.reassembled_start_seq.unwrap_or(expected_seq);
+        let mut duplicate_bytes = 0;
         let mut iterations = 0;
-        const MAX_ITERATIONS: usize = 10000; // preventinfiniteLoop
+        const MAX_ITERATIONS: usize = 10000;
 
-        loop {
+        while !self.segments.is_empty() {
             iterations += 1;
             if iterations > MAX_ITERATIONS {
                 warn!("TCP reassembleIteratecount多，MediumBreak/Judge");
                 break;
             }
 
-            // Exact match: lookup seq == expected_seq
-            if let Some(segment) = self.segments.get(&expected_seq).cloned() {
+            if let Some(segment) = self.segments.remove(&expected_seq) {
                 self.reassembled.extend_from_slice(&segment.data);
                 expected_seq = expected_seq.wrapping_add(segment.data.len() as u32);
-                to_remove.push(segment.seq);
                 continue;
             }
 
-            // Lossy gap tolerance is reserved for explicit final-flush callers.
-            // During normal reassembly we must not advance over a gap, otherwise
-            // a late packet from worker/batch reordering becomes impossible to
-            // recover and is permanently treated as missing.
+            // A shorter, fully covered retransmit may hide a longer one that
+            // still extends the tail. Consume each covered predecessor once,
+            // retaining segments before the assembled start for late prepends.
+            let preceding = self
+                .pending_before(expected_seq)
+                .next()
+                .map(|(&seq, _)| seq);
+            if let Some(seq) = preceding.filter(|&seq| seq_ge(seq, assembled_start)) {
+                let segment = self.segments.remove(&seq).expect("pending segment exists");
+                let overlap = (expected_seq.wrapping_sub(seq) as usize).min(segment.data.len());
+                duplicate_bytes += overlap;
+                let tail = &segment.data[overlap..];
+                self.reassembled.extend_from_slice(tail);
+                expected_seq = expected_seq.wrapping_add(tail.len() as u32);
+                continue;
+            }
+
+            // Only a final flush may skip missing bytes, and only after all
+            // contiguous coverage has been consumed, including overlapping tails.
             if allow_gap_skip {
-                let found_next = self.segments.range(expected_seq..).next().or_else(|| {
-                    // FIX #5: Handle TCP sequence number wraparound.
-                    // If expected_seq is near u32::MAX and segments wrap to low values,
-                    // range(expected_seq..) won't find them. Check from 0.
-                    if expected_seq > 0xF0000000 {
-                        self.segments.range(..0x10000000).next()
-                    } else {
-                        None
-                    }
-                });
-                if let Some((&next_seg_seq, _)) = found_next {
-                    let gap = next_seg_seq.wrapping_sub(expected_seq) as usize;
-                    if gap > 0 && gap <= 1500 {
+                let next = self
+                    .segments
+                    .range(expected_seq..)
+                    .next()
+                    .or_else(|| self.segments.first_key_value());
+                if let Some((&seq, _)) = next {
+                    let gap = seq.wrapping_sub(expected_seq) as usize;
+                    if (1..=1500).contains(&gap) {
                         self.gap_bytes_skipped += gap;
-                        expected_seq = next_seg_seq;
+                        expected_seq = seq;
                         continue;
                     }
                 }
             }
-
-            // O(log n) lookup: BTreeMap range for key <= expected_seq
-            let mut found_segment: Option<(u32, usize)> = None;
-
-            // range(..=expected_seq) Get key <= expected_seq ofSegment,Getlast1
-            if let Some((&seg_seq, seg)) = self.segments.range(..=expected_seq).next_back() {
-                let seg_end = seg_seq.wrapping_add(seg.data.len() as u32);
-                if seq_le(seg_seq, expected_seq) && seq_lt(expected_seq, seg_end) {
-                    let offset = expected_seq.wrapping_sub(seg_seq) as usize;
-                    if offset < seg.data.len() {
-                        found_segment = Some((seg_seq, offset));
-                    }
-                }
-            }
-
-            // : Process of TCP SequenceNumber (expected_seq <0x10000)
-            if found_segment.is_none() && expected_seq < 0x10000 {
-                // CheckHighSequenceNumberSegmentwhether
-                if let Some((&seg_seq, seg)) = self.segments.range(0xFF000000..).next_back() {
-                    let seg_end = seg_seq.wrapping_add(seg.data.len() as u32);
-                    if seq_le(seg_seq, expected_seq) && seq_lt(expected_seq, seg_end) {
-                        let offset = expected_seq.wrapping_sub(seg_seq) as usize;
-                        if offset < seg.data.len() {
-                            found_segment = Some((seg_seq, offset));
-                        }
-                    }
-                }
-            }
-
-            match found_segment {
-                Some((seg_seq, offset)) => {
-                    let Some(seg) = self.segments.get(&seg_seq) else {
-                        break; // segment evicted between lookup and access
-                    };
-                    // onlyGet expected_seq ofValid
-                    let partial = seg.data.slice(offset..);
-                    self.reassembled.extend_from_slice(&partial);
-                    expected_seq = expected_seq.wrapping_add(partial.len() as u32);
-                    to_remove.push(seg_seq);
-                }
-                None => {
-                    // not find reassembleofSegment,possibly,waitWait packet
-                    break;
-                }
-            }
+            break;
         }
 
-        // alreadyreassembleofSegment
-        for seq in to_remove {
-            self.segments.remove(&seq);
+        if duplicate_bytes != 0 {
+            self.total_bytes -= duplicate_bytes;
+            self.budget.release(duplicate_bytes);
         }
-
         self.next_seq = Some(expected_seq);
     }
 
@@ -631,9 +591,48 @@ impl TcpHalfStream {
         self.reassembled.len()
     }
 
+    /// Mid-message retirement needs a known start. A midstream capture may
+    /// still receive older bytes to prepend until its first completed transaction.
+    pub(crate) fn has_large_anchored_window(&self, initial_data_seq: Option<u32>) -> bool {
+        (self.reassembled.len() >= MAX_STREAM_SIZE / 8
+            || self.packet_count >= MAX_PACKETS_PER_STREAM / 2)
+            && self.first_seq.is_some()
+            && self.first_seq == self.retired_before.or(initial_data_seq)
+            && self.gap_bytes_skipped == 0
+    }
+
+    /// Out-of-order data and its packet quota stay charged until the gap closes.
+    /// Drop the TCP copy but keep charging any prefix still owned by the parser.
+    pub(crate) fn retire_processed(&mut self, processed_offset: &mut usize, parser_bytes: usize) {
+        if self.total_bytes == 0
+            || parser_bytes > self.total_bytes
+            || *processed_offset != self.reassembled.len()
+            || self.prepend_shift != 0
+            || !self.segments.is_empty()
+        {
+            return;
+        }
+        self.retired_before = self.next_seq;
+        self.first_seq = self.next_seq;
+        self.reassembled_start_seq = self.next_seq;
+        self.reassembled = BytesMut::new();
+        self.budget.release(self.total_bytes - parser_bytes);
+        self.total_bytes = parser_bytes;
+        self.packet_count = 0;
+        *processed_offset = 0;
+    }
+
     /// Number of pending (not yet reassembled) segments
     pub fn pending_segments(&self) -> usize {
         self.segments.len()
+    }
+
+    pub(super) fn has_capture_gap(&self) -> bool {
+        self.gap_bytes_skipped != 0 || self.has_pending_prefix()
+    }
+
+    pub(super) fn has_pending_prefix(&self) -> bool {
+        self.first_seq != self.reassembled_start_seq
     }
 
     pub fn pending_segments_diag(&self) -> TcpPendingSegmentsDiag {
@@ -1027,6 +1026,82 @@ mod tests {
     // reassembleTest
 
     #[test]
+    fn smtp_retirement_releases_capacity_and_only_resets_resolved_packet_quota() {
+        let budget = Arc::new(ReassemblyBudget::new(16));
+        let mut stream = TcpHalfStream::with_budget(Arc::clone(&budget));
+        let segment = |seq, bytes: &'static [u8]| TcpSegment {
+            seq,
+            data: Bytes::from_static(bytes),
+            is_fin: false,
+            is_rst: false,
+            timestamp: Instant::now(),
+        };
+        stream.add_segment(segment(100, b"abcd")).unwrap();
+        stream.add_segment(segment(108, b"ijkl")).unwrap();
+        let mut offset = 4;
+        stream.retire_processed(&mut offset, 0);
+        assert_eq!((offset, budget.used(), stream.packet_count), (4, 8, 2));
+        assert!(stream.reassembled.capacity() >= 4);
+        stream.packet_count = MAX_PACKETS_PER_STREAM;
+        stream.retire_processed(&mut offset, 0);
+        assert!(matches!(
+            stream.add_segment(segment(104, b"efgh")),
+            Err(StreamError::MaxpacketsExceeded)
+        ));
+
+        // With a packet slot available the same bridge closes the hole. Even
+        // then nothing retires until the parser has consumed the whole range.
+        stream.packet_count -= 1;
+        stream.add_segment(segment(104, b"efgh")).unwrap();
+        assert_eq!(stream.get_data(), b"abcdefghijkl");
+        stream.retire_processed(&mut offset, 0);
+        assert_eq!(budget.used(), 12);
+        offset = 12;
+        stream.retire_processed(&mut offset, 0);
+        assert_eq!(
+            (
+                offset,
+                budget.used(),
+                stream.packet_count,
+                stream.reassembled.capacity()
+            ),
+            (0, 0, 0, 0)
+        );
+        stream.add_segment(segment(112, b"next")).unwrap();
+        assert_eq!(stream.get_data(), b"next");
+        assert_eq!(budget.used(), 4);
+    }
+
+    #[test]
+    fn active_smtp_window_preserves_payload_quota_and_requires_a_sequence_anchor() {
+        let budget = Arc::new(ReassemblyBudget::new(16));
+        let mut stream = TcpHalfStream::with_budget(Arc::clone(&budget));
+        stream
+            .add_segment(TcpSegment {
+                seq: 100,
+                data: Bytes::from_static(b"0123456789ABCDEF"),
+                is_fin: false,
+                is_rst: false,
+                timestamp: Instant::now(),
+            })
+            .unwrap();
+        stream.packet_count = MAX_PACKETS_PER_STREAM / 2;
+        assert!(!stream.has_large_anchored_window(None));
+        assert!(!stream.has_large_anchored_window(Some(99)));
+        assert!(stream.has_large_anchored_window(Some(100)));
+        let mut consumed = 16;
+        stream.retire_processed(&mut consumed, 12);
+        assert_eq!(
+            (consumed, budget.used(), stream.reassembled.capacity()),
+            (0, 12, 0)
+        );
+        assert!(!budget.try_reserve(5));
+        assert_eq!(stream.evict_buffered_data(), 12);
+        assert_eq!(budget.used(), 0);
+        assert!(stream.has_capture_gap());
+    }
+
+    #[test]
     fn test_stream_reassembly_in_order() {
         let mut stream = TcpHalfStream::new();
 
@@ -1150,6 +1225,159 @@ mod tests {
             .unwrap();
 
         assert_eq!(stream.get_data(), b"hello world");
+    }
+
+    #[test]
+    fn spanning_retransmit_keeps_both_edges_and_deduplicates_replays() {
+        for start in [1000_u32, u32::MAX - 5] {
+            let budget = Arc::new(ReassemblyBudget::new(11));
+            let mut stream = TcpHalfStream::with_budget(Arc::clone(&budget));
+            let segment = |offset: u32, data: &'static [u8]| TcpSegment {
+                seq: start.wrapping_add(offset),
+                data: Bytes::from_static(data),
+                is_fin: false,
+                is_rst: false,
+                timestamp: Instant::now(),
+            };
+            stream.add_segment(segment(3, b"lo wo")).unwrap();
+            stream.add_segment(segment(0, b"hello world")).unwrap();
+            assert_eq!(stream.get_data(), b"hello world");
+            stream.add_segment(segment(0, b"hello world")).unwrap();
+
+            assert_eq!(stream.get_data(), b"hello world");
+            assert_eq!(stream.prepend_shift, 3);
+            assert_eq!(stream.next_seq(), Some(start.wrapping_add(11)));
+            assert_eq!(stream.total_bytes, 11);
+            assert_eq!(budget.used(), 11);
+            drop(stream);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn disconnected_prefix_waits_for_middle_segment() {
+        for start in [1000_u32, u32::MAX - 4] {
+            let budget = Arc::new(ReassemblyBudget::new(9));
+            let mut stream = TcpHalfStream::with_budget(Arc::clone(&budget));
+            let segment = |offset: u32, data: &'static [u8]| TcpSegment {
+                seq: start.wrapping_add(offset),
+                data: Bytes::from_static(data),
+                is_fin: false,
+                is_rst: false,
+                timestamp: Instant::now(),
+            };
+            stream.add_segment(segment(6, b"ghi")).unwrap();
+            stream.add_segment(segment(0, b"abc")).unwrap();
+            stream.add_segment(segment(0, b"abc")).unwrap();
+            assert_eq!(stream.get_data(), b"ghi");
+            assert_eq!(stream.pending_segments(), 1);
+            assert_eq!(stream.prepend_shift, 0);
+            assert_eq!(budget.used(), 6);
+
+            stream.add_segment(segment(3, b"def")).unwrap();
+            assert_eq!(stream.get_data(), b"abcdefghi");
+            assert_eq!(stream.pending_segments(), 0);
+            assert_eq!(stream.prepend_shift, 6);
+            assert_eq!(stream.gap_bytes_skipped, 0);
+            assert_eq!(budget.used(), 9);
+        }
+    }
+
+    #[test]
+    fn all_five_fragment_orders_preserve_contiguous_bytes() {
+        fn check_orders(order: &mut [usize; 5], depth: usize) {
+            if depth < order.len() {
+                for i in depth..order.len() {
+                    order.swap(i, depth);
+                    check_orders(order, depth + 1);
+                    order.swap(i, depth);
+                }
+                return;
+            }
+
+            const WIRE: &[u8] = b"abcdefghijklmnopqrst";
+            for start in [1000_u32, u32::MAX - 6] {
+                let budget = Arc::new(ReassemblyBudget::new(WIRE.len() as u64));
+                let mut stream = TcpHalfStream::with_budget(Arc::clone(&budget));
+                let mut seen = [false; 5];
+                for (step, &index) in order.iter().enumerate() {
+                    let offset = 4 * index;
+                    let segment = TcpSegment {
+                        seq: start.wrapping_add(offset as u32),
+                        data: Bytes::from_static(&WIRE[offset..offset + 4]),
+                        is_fin: false,
+                        is_rst: false,
+                        timestamp: Instant::now(),
+                    };
+                    stream.add_segment(segment.clone()).unwrap();
+                    stream.add_segment(segment).unwrap();
+                    seen[index] = true;
+                    let anchor = order[0];
+                    let left = seen[..anchor]
+                        .iter()
+                        .rposition(|&b| !b)
+                        .map_or(0, |i| i + 1);
+                    let right = seen[anchor..]
+                        .iter()
+                        .position(|&b| !b)
+                        .map_or(5, |i| anchor + i);
+                    assert_eq!(stream.get_data(), &WIRE[4 * left..4 * right], "{order:?}");
+                    assert_eq!(budget.used(), (step + 1) as u64 * 4);
+                }
+                assert_eq!(stream.pending_segments(), 0);
+                assert!(!stream.has_capture_gap());
+            }
+        }
+        check_orders(&mut [0, 1, 2, 3, 4], 0);
+    }
+
+    #[test]
+    fn nested_pending_retransmits_do_not_hide_a_longer_tail() {
+        let wire = Bytes::from_static(b"From: alice@example.org\r\nTo: team@example.org\r\nSubject: Meeting\r\n\r\nNotes for our next meeting.\r\n.\r\n");
+        for start in [1000_u32, u32::MAX - 30] {
+            let budget = Arc::new(ReassemblyBudget::new(256));
+            let mut stream = TcpHalfStream::with_budget(Arc::clone(&budget));
+            for range in [0..10, 20..wire.len(), 24..48, 10..50] {
+                let segment = TcpSegment {
+                    seq: start.wrapping_add(range.start as u32),
+                    data: wire.slice(range),
+                    is_fin: false,
+                    is_rst: false,
+                    timestamp: Instant::now(),
+                };
+                stream.add_segment(segment.clone()).unwrap();
+                stream.add_segment(segment).unwrap();
+            }
+            assert_eq!(stream.get_data(), &wire[..]);
+            assert_eq!(stream.pending_segments(), 0);
+            assert_eq!(stream.gap_bytes_skipped, 0);
+            assert_eq!(budget.used(), wire.len() as u64);
+        }
+    }
+
+    #[test]
+    fn final_flush_prefers_covered_tails_before_skipping_a_gap() {
+        let wire = Bytes::from_static(b"From: alice@example.org\r\nTo: team@example.org\r\nSubject: Meeting\r\n\r\nNotes for our next meeting.\r\n.\r\n");
+        for start in [1000_u32, u32::MAX - 30] {
+            let mut stream = TcpHalfStream::new();
+            for range in [0..10, 20..52, 40..88, 42..46, 88..wire.len()] {
+                stream
+                    .add_segment(TcpSegment {
+                        seq: start.wrapping_add(range.start as u32),
+                        data: wire.slice(range),
+                        is_fin: false,
+                        is_rst: false,
+                        timestamp: Instant::now(),
+                    })
+                    .unwrap();
+            }
+            assert_eq!(stream.get_data(), &wire[..10]);
+            let captured = [&wire[..10], &wire[20..]].concat();
+            assert_eq!(stream.get_data_lossy(), captured);
+            assert_eq!(stream.gap_bytes_skipped, 10);
+            assert_eq!(stream.pending_segments(), 0);
+            assert_eq!(stream.total_bytes, captured.len());
+        }
     }
 
     #[test]

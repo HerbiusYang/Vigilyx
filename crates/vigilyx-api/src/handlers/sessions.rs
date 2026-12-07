@@ -11,7 +11,8 @@ use base64::{
 };
 use std::sync::Arc;
 use uuid::Uuid;
-use vigilyx_core::{EmailContent, EmailSession};
+use vigilyx_core::security::ThreatLevel;
+use vigilyx_core::{EmailAttachment, EmailContent, EmailSession};
 
 use super::privacy;
 use super::{ApiResponse, PaginationParams, clamp_limit};
@@ -93,6 +94,10 @@ fn project_session_content(
             None
         },
         attachments,
+        // The verdict exposes S/MIME coverage reasons. The parser's per-digest
+        // index is internal inspection state.
+        smime_parts: Default::default(),
+        decoded_body_truncated: content.decoded_body_truncated,
         links: if allow_body || allow_html {
             content.links.clone()
         } else {
@@ -115,13 +120,37 @@ fn project_session_content(
     session
 }
 
+fn is_threat_level_label(level: Option<&str>) -> bool {
+    matches!(
+        level.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("low" | "medium" | "high" | "critical")
+    )
+}
+
+fn is_threat_verdict(level: ThreatLevel) -> bool {
+    level != ThreatLevel::Safe
+}
+
+/// Grant content viewing scopes for confirmed threat emails so analysts can
+/// inspect threat payloads even when global privacy mode is enabled.
+/// Attachment and EML downloads remain strictly forbidden in privacy mode.
+fn scopes_for_threat_email(
+    mut scopes: std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    scopes.insert("body".to_string());
+    scopes.insert("html".to_string());
+    scopes.insert("headers".to_string());
+    scopes
+}
+
 /// Add an explicit privacy state to detail responses so clients can distinguish
 /// an intentionally redacted message from a session that was captured without
 /// usable content.  The marker contains no message data and does not alter the
 /// existing server-side scope checks.
-fn project_session_content_payload(
+fn project_session_content_payload_with_reason(
     session: EmailSession,
     scopes: &std::collections::HashSet<String>,
+    reveal_reason: Option<&str>,
 ) -> serde_json::Value {
     let revealed = scopes.contains("__privacy_disabled__")
         || scopes.contains("body")
@@ -130,12 +159,22 @@ fn project_session_content_payload(
     let mut payload = serde_json::to_value(project_session_content(session, scopes))
         .unwrap_or_else(|_| serde_json::json!({}));
     if let Some(object) = payload.as_object_mut() {
-        object.insert(
-            "privacy".to_string(),
-            serde_json::json!({ "state": if revealed { "revealed" } else { "redacted" } }),
-        );
+        let privacy_obj = match (revealed, reveal_reason) {
+            (true, Some(reason)) => serde_json::json!({ "state": "revealed", "reason": reason }),
+            (true, None) => serde_json::json!({ "state": "revealed" }),
+            (false, _) => serde_json::json!({ "state": "redacted" }),
+        };
+        object.insert("privacy".to_string(), privacy_obj);
     }
     payload
+}
+
+#[cfg(test)]
+fn project_session_content_payload(
+    session: EmailSession,
+    scopes: &std::collections::HashSet<String>,
+) -> serde_json::Value {
+    project_session_content_payload_with_reason(session, scopes, None)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -174,7 +213,16 @@ fn project_session_page(
     SessionPage {
         items: sessions
             .into_iter()
-            .map(|session| project_session_content(session, scopes))
+            .map(|session| {
+                if !privacy::is_privacy_disabled(scopes)
+                    && is_threat_level_label(session.threat_level.as_deref())
+                {
+                    let threat_scopes = scopes_for_threat_email(scopes.clone());
+                    project_session_content(session, &threat_scopes)
+                } else {
+                    project_session_content(session, scopes)
+                }
+            })
             .collect(),
         total,
         page: params.page,
@@ -334,11 +382,35 @@ pub async fn get_session(
     };
 
     match state.db.get_session_without_attachment_content(uuid).await {
-        Ok(Some(session)) => (
-            StatusCode::OK,
-            ApiResponse::<serde_json::Value>::ok(project_session_content_payload(session, &scopes)),
-        )
-            .into_response(),
+        Ok(Some(session)) => {
+            let (effective_scopes, reveal_reason) = if !privacy::is_privacy_disabled(&scopes) {
+                match state.engine_db.get_verdict_by_session(uuid).await {
+                    Ok(Some(verdict)) if is_threat_verdict(verdict.threat_level) => {
+                        (scopes_for_threat_email(scopes), Some("threat_email"))
+                    }
+                    Ok(_) => (scopes, None),
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id = %uuid,
+                            error = %error,
+                            "Verdict lookup failed during privacy projection; keeping default privacy scopes"
+                        );
+                        (scopes, None)
+                    }
+                }
+            } else {
+                (scopes, None)
+            };
+            (
+                StatusCode::OK,
+                ApiResponse::<serde_json::Value>::ok(project_session_content_payload_with_reason(
+                    session,
+                    &effective_scopes,
+                    reveal_reason,
+                )),
+            )
+                .into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             ApiResponse::<serde_json::Value>::err("Session not found"),
@@ -356,8 +428,8 @@ pub async fn get_session(
 pub async fn download_attachment(
     State(state): State<Arc<AppState>>,
     Path((id, index)): Path<(String, usize)>,
-    headers: HeaderMap,
-    user: AuthenticatedUser,
+    _headers: HeaderMap,
+    _user: AuthenticatedUser,
 ) -> axum::response::Response {
     use axum::body::Body;
 
@@ -366,24 +438,14 @@ pub async fn download_attachment(
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid UUID").into_response(),
     };
 
-    let allowed = match privacy::consume_scope(
-        &state,
-        &user,
-        privacy::request_id_header(&headers),
-        "attachment",
-        &format!("{id}:{index}"),
-        "attachment_download",
-    )
-    .await
-    {
-        Ok(allowed) => allowed,
-        Err(error) => {
-            tracing::error!(error = %error, "Privacy attachment lease validation failed");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response();
-        }
-    };
-    if !allowed {
-        return (StatusCode::FORBIDDEN, "Privacy approval required").into_response();
+    // Data-security / privacy mode strictly forbids attachment downloads
+    // (including for threat emails whose message body is visible for triage).
+    if privacy::privacy_enabled(&state).await {
+        return (
+            StatusCode::FORBIDDEN,
+            "Attachment download is disabled in privacy mode",
+        )
+            .into_response();
     }
 
     let session = match state.db.get_session(uuid).await {
@@ -449,7 +511,22 @@ pub async fn download_attachment(
             .into_response();
     }
 
-    let filename = sanitize_download_filename(&attachment.filename, "attachment.bin");
+    if let Err(reason) = validate_attachment_download_integrity(&session, attachment, &bytes) {
+        tracing::warn!(
+            session_id = %session.id,
+            attachment_index = index,
+            filename = %attachment.filename,
+            size = bytes.len(),
+            is_complete = session.content.is_complete,
+            truncated = session.content.truncated,
+            error_reason = ?session.error_reason,
+            reason,
+            "Blocked download of incomplete or corrupted attachment"
+        );
+        return (StatusCode::UNPROCESSABLE_ENTITY, reason).into_response();
+    }
+
+    let content_disposition = build_content_disposition(&attachment.filename, "attachment.bin");
     let content_type = safe_content_type(&attachment.content_type);
 
     axum::http::Response::builder()
@@ -459,10 +536,7 @@ pub async fn download_attachment(
         .header(header::CACHE_CONTROL, "no-store, no-cache")
         .header(header::PRAGMA, "no-cache")
         .header("x-content-type-options", "nosniff")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition)
         .body(Body::from(bytes))
         .unwrap_or_else(|_| {
             (
@@ -477,8 +551,8 @@ pub async fn download_attachment(
 pub async fn download_eml(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
-    user: AuthenticatedUser,
+    _headers: HeaderMap,
+    _user: AuthenticatedUser,
 ) -> axum::response::Response {
     use axum::body::Body;
 
@@ -489,40 +563,20 @@ pub async fn download_eml(
         }
     };
 
-    let allowed = match privacy::consume_scope(
-        &state,
-        &user,
-        privacy::request_id_header(&headers),
-        "session",
-        &id,
-        "eml_download",
-    )
-    .await
-    {
-        Ok(allowed) => allowed,
-        Err(error) => {
-            tracing::error!(error = %error, "Privacy EML lease validation failed");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response();
-        }
-    };
-    if !allowed {
-        return (StatusCode::FORBIDDEN, "Privacy approval required").into_response();
+    // EML packages embed all attachments, so EML download must also remain
+    // disabled while data-security / privacy mode is active.
+    if privacy::privacy_enabled(&state).await {
+        return (
+            StatusCode::FORBIDDEN,
+            "EML download is disabled in privacy mode",
+        )
+            .into_response();
     }
 
     match state.db.get_session(uuid).await {
         Ok(Some(session)) => {
-            let estimated_size = session.estimated_reconstructed_eml_size();
-            if estimated_size > MAX_EML_DOWNLOAD_BYTES {
-                tracing::warn!(
-                    session_id = %session.id,
-                    estimated_size,
-                    max_size = MAX_EML_DOWNLOAD_BYTES,
-                    "Blocked oversized EML download"
-                );
-                return (StatusCode::PAYLOAD_TOO_LARGE, "EML download too large").into_response();
-            }
-
-            let Some(eml_bytes) = session.reconstruct_eml_limited(MAX_EML_DOWNLOAD_BYTES) else {
+            let Some(eml_bytes) = session.reconstruct_download_eml_limited(MAX_EML_DOWNLOAD_BYTES)
+            else {
                 tracing::warn!(
                     session_id = %session.id,
                     max_size = MAX_EML_DOWNLOAD_BYTES,
@@ -534,31 +588,26 @@ pub async fn download_eml(
                 return (StatusCode::NOT_FOUND, "No email content to reconstruct").into_response();
             }
 
-            // Sanitize filename from subject
-            let filename = session
-                .subject
-                .as_deref()
-                .unwrap_or("email")
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
-                .take(50)
-                .collect::<String>();
-            let filename = if filename.trim().is_empty() {
-                "email".to_string()
-            } else {
-                filename
-            };
+            let raw_name = format!(
+                "{}.eml",
+                session
+                    .subject
+                    .as_deref()
+                    .unwrap_or("email")
+                    .chars()
+                    .take(50)
+                    .collect::<String>()
+            );
+            let content_disposition = build_content_disposition(&raw_name, "email.eml");
 
             axum::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "message/rfc822")
+                .header(header::CONTENT_LENGTH, eml_bytes.len().to_string())
                 .header(header::CACHE_CONTROL, "no-store, no-cache")
                 .header(header::PRAGMA, "no-cache")
                 .header("x-content-type-options", "nosniff")
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{}.eml\"", filename),
-                )
+                .header(header::CONTENT_DISPOSITION, content_disposition)
                 .body(Body::from(eml_bytes))
                 .unwrap_or_else(|_| {
                     (
@@ -630,18 +679,115 @@ pub async fn get_related_sessions(
     (StatusCode::OK, ApiResponse::ok(related))
 }
 
+fn is_pdf_attachment(filename: &str, content_type: &str) -> bool {
+    let lower_ct = content_type.to_ascii_lowercase();
+    let lower_name = filename.trim().to_ascii_lowercase();
+    lower_ct.contains("pdf") || lower_name.ends_with(".pdf")
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn has_incomplete_capture_reason(error_reason: Option<&str>) -> bool {
+    let Some(reason) = error_reason else {
+        return false;
+    };
+    reason.contains("smtp_stream_gap")
+        || reason.contains("smtp_payload_incomplete")
+        || reason.contains("mime_content_incomplete")
+}
+
+/// Reject downloads for attachments whose capture was incomplete/truncated or
+/// whose PDF binary structure is visibly broken (missing `%PDF-` header or
+/// `%%EOF` trailer) so users do not silently save unopenable files.
+fn validate_attachment_download_integrity(
+    session: &EmailSession,
+    attachment: &EmailAttachment,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    if !session.content.is_complete
+        || has_incomplete_capture_reason(session.error_reason.as_deref())
+    {
+        return Err(
+            "Attachment capture is incomplete due to packet loss or stream gap; file cannot be opened safely",
+        );
+    }
+    if session.content.truncated {
+        return Err("Email payload was truncated during capture; attachment is incomplete");
+    }
+    if is_pdf_attachment(&attachment.filename, &attachment.content_type) {
+        let head = &bytes[..bytes.len().min(1024)];
+        if !contains_subslice(head, b"%PDF-") {
+            return Err("PDF attachment is corrupted (missing %PDF- header)");
+        }
+        let tail_start = bytes.len().saturating_sub(1024);
+        let tail = &bytes[tail_start..];
+        if !contains_subslice(tail, b"%%EOF") {
+            return Err("PDF attachment is incomplete or truncated (missing %%EOF trailer)");
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_download_filename(filename: &str, fallback: &str) -> String {
-    let sanitized = filename
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let (raw_stem, ext) = match base.rsplit_once('.') {
+        Some((stem, ext)) if !ext.is_empty() => {
+            let clean_ext: String = ext
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect();
+            (stem, clean_ext)
+        }
+        _ => (base, String::new()),
+    };
+    let stem = raw_stem
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(120)
-        .collect::<String>();
-    let sanitized = sanitized.trim_start_matches('.').to_string();
-    if sanitized.is_empty() {
-        fallback.to_string()
-    } else {
-        sanitized
+        .take(100)
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string();
+    match (stem.is_empty(), ext.is_empty()) {
+        (false, false) => format!("{stem}.{ext}"),
+        (false, true) => stem,
+        (true, false) => format!("attachment.{ext}"),
+        (true, true) => fallback.to_string(),
     }
+}
+
+fn build_content_disposition(filename: &str, fallback: &str) -> String {
+    let ascii = sanitize_download_filename(filename, fallback);
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let clean_utf8: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+        .take(120)
+        .collect();
+    let utf8_source = if clean_utf8.trim().is_empty() {
+        ascii.as_str()
+    } else {
+        clean_utf8.trim()
+    };
+    let mut encoded = String::with_capacity(utf8_source.len());
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in utf8_source.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
 fn safe_content_type(content_type: &str) -> &str {
@@ -659,11 +805,15 @@ fn safe_content_type(content_type: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        project_session_content, project_session_content_payload, project_session_page,
-        redact_related_session_content, safe_content_type, sanitize_download_filename,
+        build_content_disposition, is_threat_verdict, project_session_content,
+        project_session_content_payload, project_session_content_payload_with_reason,
+        project_session_page, redact_related_session_content, safe_content_type,
+        sanitize_download_filename, scopes_for_threat_email,
+        validate_attachment_download_integrity,
     };
     use base64::Engine as _;
     use std::collections::HashSet;
+    use vigilyx_core::security::ThreatLevel;
     use vigilyx_core::{
         EmailAttachment, EmailLink, EmailSession, Protocol, SmtpAuthInfo, SmtpDialogEntry,
     };
@@ -1004,12 +1154,22 @@ mod tests {
     fn download_headers_are_sanitized() {
         assert_eq!(
             sanitize_download_filename("../恶意\r\n.txt", "attachment.bin"),
-            "txt"
+            "attachment.txt"
+        );
+        assert_eq!(
+            sanitize_download_filename("报价单.pdf", "attachment.bin"),
+            "attachment.pdf"
         );
         assert_eq!(
             sanitize_download_filename("\r\n", "attachment.bin"),
             "attachment.bin"
         );
+        let disp = build_content_disposition("报价单.pdf", "attachment.bin");
+        assert_eq!(
+            disp,
+            "attachment; filename=\"attachment.pdf\"; filename*=UTF-8''%E6%8A%A5%E4%BB%B7%E5%8D%95.pdf"
+        );
+        assert!(!disp.contains('\r') && !disp.contains('\n'));
         assert_eq!(safe_content_type("text/plain"), "text/plain");
         assert_eq!(
             safe_content_type("text/plain\r\nx: y"),
@@ -1019,5 +1179,99 @@ mod tests {
             safe_content_type("text/plain; charset=utf-8"),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn threat_email_reveals_content_in_privacy_mode_without_attachment_bytes() {
+        assert!(!is_threat_verdict(ThreatLevel::Safe));
+        for level in [
+            ThreatLevel::Low,
+            ThreatLevel::Medium,
+            ThreatLevel::High,
+            ThreatLevel::Critical,
+        ] {
+            assert!(is_threat_verdict(level));
+        }
+
+        let scopes = scopes_for_threat_email(HashSet::new());
+        let payload = project_session_content_payload_with_reason(
+            populated_session(),
+            &scopes,
+            Some("threat_email"),
+        );
+        assert_eq!(payload["privacy"]["state"], "revealed");
+        assert_eq!(payload["privacy"]["reason"], "threat_email");
+        assert_eq!(payload["content"]["body_text"], "confidential plain body");
+        assert_eq!(
+            payload["content"]["body_html"],
+            "<p>confidential html body</p>"
+        );
+        assert_eq!(payload["subject"], "Confidential subject");
+        assert!(payload["content"]["attachments"][0]["content_base64"].is_null());
+    }
+
+    #[test]
+    fn session_page_reveals_threat_rows_while_masking_safe_rows() {
+        let mut threat = populated_session();
+        threat.threat_level = Some("high".to_string());
+        let mut safe = populated_session();
+        safe.threat_level = Some("safe".to_string());
+        let params: super::PaginationParams = serde_json::from_value(serde_json::json!({
+            "page": 1, "limit": 10, "skip_count": false,
+        }))
+        .unwrap();
+
+        let page = project_session_page(vec![threat, safe], 2, &params, &HashSet::new(), None);
+        assert_eq!(
+            page.items[0].subject.as_deref(),
+            Some("Confidential subject")
+        );
+        assert_eq!(
+            page.items[0].mail_from.as_deref(),
+            Some("analyst@corp.example")
+        );
+        assert!(
+            page.items[0].content.attachments[0]
+                .content_base64
+                .is_none()
+        );
+        assert_eq!(page.items[1].subject.as_deref(), Some("C******t"));
+        assert_eq!(
+            page.items[1].mail_from.as_deref(),
+            Some("a****@corp.example")
+        );
+    }
+
+    #[test]
+    fn attachment_integrity_rejects_incomplete_or_corrupted_pdf_and_accepts_valid_pdf() {
+        let mut session = populated_session();
+        session.content.is_complete = true;
+        session.content.truncated = false;
+        session.error_reason = None;
+        let pdf_att = EmailAttachment {
+            filename: "报价单.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size: 32,
+            hash: "abc".to_string(),
+            content_base64: None,
+        };
+
+        let valid_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        assert!(validate_attachment_download_integrity(&session, &pdf_att, valid_pdf).is_ok());
+
+        let truncated_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n";
+        assert!(validate_attachment_download_integrity(&session, &pdf_att, truncated_pdf).is_err());
+
+        let raw_base64_pdf = b"JVBERi0xLjQKMSAwIG9iago=";
+        assert!(
+            validate_attachment_download_integrity(&session, &pdf_att, raw_base64_pdf).is_err()
+        );
+
+        session.content.is_complete = false;
+        assert!(validate_attachment_download_integrity(&session, &pdf_att, valid_pdf).is_err());
+
+        session.content.is_complete = true;
+        session.error_reason = Some("inspection:smtp_stream_gap;mime_content_incomplete".into());
+        assert!(validate_attachment_download_integrity(&session, &pdf_att, valid_pdf).is_err());
     }
 }

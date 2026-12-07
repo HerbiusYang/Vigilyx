@@ -216,9 +216,32 @@ class DeploymentVerifier(unittest.TestCase):
     def test_mta_does_not_wait_for_inactive_mirror_streams(self):
         with patch("sys.argv", ["verify-deployment.py", "--mode", "mta"]), \
              patch.object(VERIFY, "postgres_settings", return_value={}), \
-             patch.object(VERIFY, "wait_for_streams") as wait, contextlib.redirect_stdout(io.StringIO()):
+             patch.object(VERIFY, "wait_for_streams") as wait, \
+             patch.object(VERIFY, "wait_for_mta", return_value={"health": "healthy"}) as wait_mta, \
+             contextlib.redirect_stdout(io.StringIO()):
             VERIFY.main()
         wait.assert_not_called()
+        wait_mta.assert_called_once_with(120, 3)
+
+    def test_mta_waits_for_listener_health(self):
+        clock = [0.0]
+        observations = [
+            '{"Status":"running","Health":{"Status":"starting"}}',
+            '{"Status":"running","Health":{"Status":"healthy"}}',
+        ]
+        with patch.object(VERIFY, "run", side_effect=observations), \
+             patch.object(VERIFY.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(VERIFY.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            self.assertEqual(VERIFY.wait_for_mta(10, 2), {"process": "running", "health": "healthy"})
+        self.assertEqual(clock[0], 2)
+
+    def test_running_mta_with_unhealthy_listener_fails_verification(self):
+        clock = [0.0]
+        with patch.object(VERIFY, "run", return_value='{"Status":"running","Health":{"Status":"unhealthy"}}'), \
+             patch.object(VERIFY.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(VERIFY.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            with self.assertRaisesRegex(RuntimeError, "SMTP/SMTPS.*health=unhealthy"):
+                VERIFY.wait_for_mta(2, 1)
 
 
 if __name__ == "__main__":

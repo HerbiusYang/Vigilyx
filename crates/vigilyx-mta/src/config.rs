@@ -22,8 +22,8 @@ pub const MTA_MAX_CONNECTIONS_PER_IP_MAX: usize = 1000;
 pub const MTA_MAX_RECIPIENTS_MIN: usize = 1;
 pub const MTA_MAX_RECIPIENTS_MAX: usize = 10_000;
 pub const MTA_MAX_RECIPIENTS_DEFAULT: usize = 50;
-/// Shared byte budget across all in-flight SMTP DATA/BDAT buffers. A
-/// connection cap alone still permits a synchronized allocation burst.
+/// Shared byte budget across SMTP reception and in-flight message processing.
+/// A connection cap alone still permits a synchronized allocation burst.
 pub const MTA_MESSAGE_MEMORY_BUDGET_MIN_BYTES: usize = 32 * 1024 * 1024;
 pub const MTA_MESSAGE_MEMORY_BUDGET_DEFAULT_BYTES: usize = 256 * 1024 * 1024;
 pub const MTA_MESSAGE_MEMORY_BUDGET_MAX_BYTES: usize = 1024 * 1024 * 1024;
@@ -91,8 +91,7 @@ pub struct MtaConfig {
 
     pub max_message_size: usize,
 
-    /// Shared in-flight message byte budget. Permits are held only while a
-    /// connection owns the corresponding DATA/BDAT buffer bytes.
+    /// Shared byte budget from SMTP reception until processing and delivery finish.
     #[serde(skip, default = "default_message_memory_budget")]
     pub message_memory_budget: Arc<Semaphore>,
 
@@ -132,6 +131,147 @@ pub struct DownstreamConfig {
     pub timeout_secs: u32,
 }
 
+/// Routing and DLP settings shared by the SMTP listener and quarantine release.
+#[derive(Debug, Clone)]
+pub struct MtaRelayConfig {
+    pub downstream: DownstreamConfig,
+    pub outbound: Option<DownstreamConfig>,
+    pub dlp: crate::dlp::DlpConfig,
+}
+
+impl MtaRelayConfig {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let downstream_host = std::env::var("MTA_DOWNSTREAM_HOST").unwrap_or_default();
+        let downstream_port: u16 = std::env::var("MTA_DOWNSTREAM_PORT")
+            .unwrap_or_else(|_| "25".into())
+            .parse()?;
+
+        Ok(Self {
+            downstream: DownstreamConfig {
+                host: downstream_host,
+                port: downstream_port,
+                starttls: std::env::var("MTA_DOWNSTREAM_STARTTLS")
+                    .unwrap_or_else(|_| "true".into())
+                    .parse()?,
+                timeout_secs: 30,
+            },
+            outbound: normalize_optional_outbound_host(std::env::var("MTA_OUTBOUND_HOST").ok())
+                .map(|host| {
+                    let port = std::env::var("MTA_OUTBOUND_PORT")
+                        .ok()
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(25);
+                    let starttls = std::env::var("MTA_OUTBOUND_STARTTLS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(true);
+                    DownstreamConfig {
+                        host,
+                        port,
+                        starttls,
+                        timeout_secs: 30,
+                    }
+                }),
+            dlp: crate::dlp::DlpConfig::from_env(),
+        })
+    }
+
+    pub fn apply_saved_config(&mut self, raw: &str) -> anyhow::Result<()> {
+        let value = serde_json::from_str::<serde_json::Value>(raw)?;
+        apply_relay_overrides(
+            &mut self.downstream,
+            &mut self.outbound,
+            &mut self.dlp,
+            &value,
+        );
+        Ok(())
+    }
+}
+
+fn apply_relay_overrides(
+    downstream: &mut DownstreamConfig,
+    outbound: &mut Option<DownstreamConfig>,
+    dlp: &mut crate::dlp::DlpConfig,
+    val: &serde_json::Value,
+) {
+    if let Some(h) = val
+        .get("mta_downstream_host")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        tracing::info!(old = %downstream.host, new = %h, "DB override: downstream host");
+        downstream.host = h.to_string();
+    }
+    if let Some(p) = val.get("mta_downstream_port").and_then(|v| v.as_u64()) {
+        match valid_mta_port(p) {
+            Some(port) => downstream.port = port,
+            None => tracing::warn!(
+                port = p,
+                "Ignoring invalid MTA downstream port from DB override"
+            ),
+        }
+    }
+    if let Some(s) = val.get("mta_starttls").and_then(|v| v.as_bool()) {
+        downstream.starttls = s;
+    }
+    // Outbound routing is a separate trust boundary from the inbound
+    // downstream. Keep the environment value as the default, but let
+    // the deployment API override it without silently reusing the
+    // inbound relay when an explicit empty value disables outbound.
+    if let Some(host) = val.get("mta_outbound_host").and_then(|v| v.as_str()) {
+        let host = host.trim();
+        if host.is_empty() {
+            *outbound = None;
+        } else {
+            let port = val
+                .get("mta_outbound_port")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|port| *port > 0)
+                .or_else(|| outbound.as_ref().map(|relay| relay.port))
+                .unwrap_or(25);
+            let starttls = val
+                .get("mta_outbound_starttls")
+                .and_then(|v| v.as_bool())
+                .or_else(|| outbound.as_ref().map(|relay| relay.starttls))
+                .unwrap_or(true);
+            *outbound = Some(DownstreamConfig {
+                host: host.to_string(),
+                port,
+                starttls,
+                timeout_secs: outbound
+                    .as_ref()
+                    .map(|relay| relay.timeout_secs)
+                    .unwrap_or(30),
+            });
+        }
+    } else if let Some(outbound) = outbound.as_mut() {
+        if let Some(port) = val
+            .get("mta_outbound_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|port| *port > 0)
+        {
+            outbound.port = port;
+        }
+        if let Some(starttls) = val.get("mta_outbound_starttls").and_then(|v| v.as_bool()) {
+            outbound.starttls = starttls;
+        }
+    }
+    // DLP configuration (saved from the frontend via deployment_mode)
+    if let Some(e) = val.get("mta_dlp_enabled").and_then(|v| v.as_bool()) {
+        dlp.enabled = e;
+    }
+    if let Some(a) = val.get("mta_dlp_action").and_then(|v| v.as_str()) {
+        match a.to_lowercase().as_str() {
+            "block" => dlp.action = crate::dlp::DlpAction::Block,
+            "allow" | "allow_and_alert" => dlp.action = crate::dlp::DlpAction::AllowAndAlert,
+            "quarantine" => dlp.action = crate::dlp::DlpAction::Quarantine,
+            _ => {}
+        }
+    }
+}
+
 impl MtaConfig {
     /// Fields whose UI settings can override DB values (env vars remain the defaults).
     pub async fn override_from_db(&mut self, db_url: &str) -> anyhow::Result<()> {
@@ -142,26 +282,18 @@ impl MtaConfig {
                 .await?;
         pool.close().await;
 
-        if let Some((raw,)) = row
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            if let Some(h) = val
-                .get("mta_downstream_host")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                tracing::info!(old = %self.downstream.host, new = %h, "DB override: downstream host");
-                self.downstream.host = h.to_string();
-            }
-            if let Some(p) = val.get("mta_downstream_port").and_then(|v| v.as_u64()) {
-                match valid_mta_port(p) {
-                    Some(port) => self.downstream.port = port,
-                    None => tracing::warn!(
-                        port = p,
-                        "Ignoring invalid MTA downstream port from DB override"
-                    ),
-                }
-            }
+        if let Some((raw,)) = row {
+            let val: serde_json::Value = serde_json::from_str(&raw)?;
+            anyhow::ensure!(
+                val.is_object(),
+                "Stored deployment settings must be an object"
+            );
+            apply_relay_overrides(
+                &mut self.downstream,
+                &mut self.outbound,
+                &mut self.dlp,
+                &val,
+            );
             if let Some(t) = val.get("mta_inline_timeout_secs").and_then(|v| v.as_u64()) {
                 let timeout = u32::try_from(t).unwrap_or(MTA_INLINE_TIMEOUT_MAX_SECS);
                 self.inline_timeout_secs = clamp_inline_timeout_secs(timeout);
@@ -187,62 +319,12 @@ impl MtaConfig {
             if let Some(max_recipients) = max_recipients_db_override(&val) {
                 self.max_recipients = max_recipients;
             }
-            if let Some(s) = val.get("mta_starttls").and_then(|v| v.as_bool()) {
-                self.downstream.starttls = s;
+            if val.get("mta_fail_open").and_then(|v| v.as_bool()) == Some(true) {
+                tracing::warn!(
+                    "Ignoring legacy mta_fail_open=true because completed inspection is required for relay"
+                );
             }
-            // Outbound routing is a separate trust boundary from the inbound
-            // downstream. Keep the environment value as the default, but let
-            // the deployment API override it without silently reusing the
-            // inbound relay when an explicit empty value disables outbound.
-            if let Some(host) = val.get("mta_outbound_host").and_then(|v| v.as_str()) {
-                let host = host.trim();
-                if host.is_empty() {
-                    self.outbound = None;
-                } else {
-                    let port = val
-                        .get("mta_outbound_port")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|v| u16::try_from(v).ok())
-                        .filter(|port| *port > 0)
-                        .or_else(|| self.outbound.as_ref().map(|relay| relay.port))
-                        .unwrap_or(25);
-                    let starttls = val
-                        .get("mta_outbound_starttls")
-                        .and_then(|v| v.as_bool())
-                        .or_else(|| self.outbound.as_ref().map(|relay| relay.starttls))
-                        .unwrap_or(true);
-                    self.outbound = Some(DownstreamConfig {
-                        host: host.to_string(),
-                        port,
-                        starttls,
-                        timeout_secs: self
-                            .outbound
-                            .as_ref()
-                            .map(|relay| relay.timeout_secs)
-                            .unwrap_or(30),
-                    });
-                }
-            } else if let Some(outbound) = self.outbound.as_mut() {
-                if let Some(port) = val
-                    .get("mta_outbound_port")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| u16::try_from(v).ok())
-                    .filter(|port| *port > 0)
-                {
-                    outbound.port = port;
-                }
-                if let Some(starttls) = val.get("mta_outbound_starttls").and_then(|v| v.as_bool()) {
-                    outbound.starttls = starttls;
-                }
-            }
-            if let Some(f) = val.get("mta_fail_open").and_then(|v| v.as_bool()) {
-                self.fail_open = f;
-            }
-            if let Some(d) = val
-                .get("mta_local_domains")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(d) = val.get("mta_local_domains").and_then(|v| v.as_str()) {
                 let mut domains: Vec<String> = d
                     .split(',')
                     .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
@@ -250,29 +332,13 @@ impl MtaConfig {
                     .collect();
                 domains.sort();
                 domains.dedup();
-                if !domains.is_empty() {
-                    self.local_domains = domains;
-                }
+                self.local_domains = domains;
             }
             if let Some(raw) = val
                 .get("mta_trusted_upstream_cidrs")
                 .and_then(|v| v.as_str())
             {
                 self.trusted_upstream_cidrs = normalize_trusted_upstream_cidrs(raw);
-            }
-            // DLP configuration (saved from the frontend via deployment_mode)
-            if let Some(e) = val.get("mta_dlp_enabled").and_then(|v| v.as_bool()) {
-                self.dlp.enabled = e;
-            }
-            if let Some(a) = val.get("mta_dlp_action").and_then(|v| v.as_str()) {
-                match a.to_lowercase().as_str() {
-                    "block" => self.dlp.action = crate::dlp::DlpAction::Block,
-                    "allow" | "allow_and_alert" => {
-                        self.dlp.action = crate::dlp::DlpAction::AllowAndAlert
-                    }
-                    "quarantine" => self.dlp.action = crate::dlp::DlpAction::Quarantine,
-                    _ => {}
-                }
             }
         }
         Ok(())
@@ -324,11 +390,12 @@ impl MtaConfig {
             anyhow::bail!("MTA_SMTPS_PORT requires MTA_TLS_CERT and MTA_TLS_KEY");
         }
 
-        let downstream_host =
-            std::env::var("MTA_DOWNSTREAM_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-        let downstream_port: u16 = std::env::var("MTA_DOWNSTREAM_PORT")
-            .unwrap_or_else(|_| "25".into())
-            .parse()?;
+        if std::env::var("MTA_FAIL_OPEN").as_deref() == Ok("true") {
+            tracing::warn!(
+                "Ignoring legacy MTA_FAIL_OPEN=true because completed inspection is required for relay"
+            );
+        }
+        let relay = MtaRelayConfig::from_env()?;
         let mut local_domains = std::env::var("MTA_LOCAL_DOMAINS")
             .unwrap_or_default()
             .split(',')
@@ -343,6 +410,12 @@ impl MtaConfig {
                 .unwrap_or_default(),
         );
 
+        let message_memory_budget = message_memory_budget_from_env();
+        let max_message_size = (25 * 1024 * 1024).min(
+            crate::server::connection::max_message_size_for_memory_budget(
+                message_memory_budget.available_permits(),
+            ),
+        );
         Ok(Self {
             listen_smtp: listen_addr.parse()?,
             listen_submission: submission_port
@@ -357,31 +430,8 @@ impl MtaConfig {
                     .parse()?,
             ),
             tls,
-            downstream: DownstreamConfig {
-                host: downstream_host,
-                port: downstream_port,
-                starttls: std::env::var("MTA_DOWNSTREAM_STARTTLS")
-                    .unwrap_or_else(|_| "true".into())
-                    .parse()?,
-                timeout_secs: 30,
-            },
-            outbound: normalize_optional_outbound_host(std::env::var("MTA_OUTBOUND_HOST").ok())
-                .map(|host| {
-                    let port = std::env::var("MTA_OUTBOUND_PORT")
-                        .ok()
-                        .and_then(|p| p.parse().ok())
-                        .unwrap_or(25);
-                    let starttls = std::env::var("MTA_OUTBOUND_STARTTLS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(true);
-                    DownstreamConfig {
-                        host,
-                        port,
-                        starttls,
-                        timeout_secs: 30,
-                    }
-                }),
+            downstream: relay.downstream,
+            outbound: relay.outbound,
             local_domains,
             trusted_upstream_cidrs,
             inline_timeout_secs: clamp_inline_timeout_secs(
@@ -389,19 +439,17 @@ impl MtaConfig {
                     .unwrap_or_else(|_| "8".into())
                     .parse()?,
             ),
-            // SEC: fail closed by default. When the engine times out or is overloaded, return 451 and do not pass through unscanned mail.
-            // If the business truly requires delivery over scanning completeness, explicitly set MTA_FAIL_OPEN=true.
-            fail_open: std::env::var("MTA_FAIL_OPEN")
-                .unwrap_or_else(|_| "false".into())
-                .parse()?,
+            // Retained in the serialized config for compatibility. Incomplete
+            // analysis never grants downstream relay.
+            fail_open: false,
             // SEC: require TLS by default for inbound SMTP. Deployments that
             // intentionally accept plaintext must opt out explicitly with
             // MTA_REQUIRE_STARTTLS=false.
             require_starttls,
             quarantine_threshold: ThreatLevel::Medium,
             reject_threshold: ThreatLevel::Critical,
-            max_message_size: 25 * 1024 * 1024, // 25MB (OOM)
-            message_memory_budget: message_memory_budget_from_env(),
+            max_message_size,
+            message_memory_budget,
             max_recipients: clamp_max_recipients(
                 std::env::var("MTA_MAX_RECIPIENTS")
                     .unwrap_or_else(|_| MTA_MAX_RECIPIENTS_DEFAULT.to_string())
@@ -413,7 +461,7 @@ impl MtaConfig {
                 &std::env::var("MTA_HOSTNAME").unwrap_or_else(|_| "vigilyx-mta".into()),
             )
             .map_err(|reason| anyhow::anyhow!("invalid MTA_HOSTNAME: {reason}"))?,
-            dlp: crate::dlp::DlpConfig::from_env(),
+            dlp: relay.dlp,
         })
     }
 }

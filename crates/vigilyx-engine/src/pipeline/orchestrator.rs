@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use petgraph::stable_graph::{NodeIndex, StableDiGraph};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{ConditionConfig, PipelineConfig};
@@ -68,16 +69,31 @@ impl PipelineExecutionOutcome {
     /// while remaining present in `failed_modules`, `timed_out_modules`, module
     /// results, and metrics for operator visibility.
     pub fn disposition_incomplete_summary(&self) -> Option<String> {
+        self.incomplete_summary(true)
+    }
+
+    /// SMTP delivery cannot rely on an advisory failure exemption.
+    pub(super) fn delivery_incomplete_summary(&self) -> Option<String> {
+        self.incomplete_summary(false)
+    }
+
+    fn incomplete_summary(&self, allow_advisory_failure: bool) -> Option<String> {
         let blocking_timed_out_modules = self
             .timed_out_modules
             .iter()
-            .filter(|module| !NON_BLOCKING_DISPOSITION_MODULES.contains(&module.as_str()))
+            .filter(|module| {
+                !allow_advisory_failure
+                    || !NON_BLOCKING_DISPOSITION_MODULES.contains(&module.as_str())
+            })
             .cloned()
             .collect::<Vec<_>>();
         let blocking_failed_modules = self
             .failed_modules
             .iter()
-            .filter(|module| !NON_BLOCKING_DISPOSITION_MODULES.contains(&module.as_str()))
+            .filter(|module| {
+                !allow_advisory_failure
+                    || !NON_BLOCKING_DISPOSITION_MODULES.contains(&module.as_str())
+            })
             .cloned()
             .collect::<Vec<_>>();
         let mut dependency_blocked_modules = self
@@ -125,7 +141,7 @@ struct DagNode {
     module: Arc<dyn SecurityModule>,
     condition: Option<ConditionConfig>,
     /// Hard module dependencies plus any configured conditional dependency.
-    /// Dependencies omitted from the active DAG (disabled/deferred modules)
+    /// Dependencies omitted from the active DAG (for example, disabled modules)
     /// remain here so the node is skipped instead of becoming a false root.
     required_dependencies: Vec<String>,
     timeout: Duration,
@@ -146,86 +162,14 @@ pub struct PipelineOrchestrator {
     node_count: usize,
     /// Global pipeline timeout (safety net).
     global_timeout: Duration,
+    cpu_slots: Arc<Semaphore>,
 }
 
 impl PipelineOrchestrator {
-    /// Build the bounded synchronous tier used by MTA inline delivery.
-    ///
-    /// The full passive pipeline remains unchanged. Only enabled modules that
-    /// explicitly (or conservatively by built-in metadata) opt into an inline
-    /// priority are copied into this DAG. Slow network/AI modules therefore
-    /// cannot consume the SMTP deadline; the caller can enqueue the same
-    /// session for the full asynchronous pipeline after returning a verdict.
-    pub fn build_inline(
-        all_modules: &HashMap<String, Arc<dyn SecurityModule>>,
-        config: &PipelineConfig,
-        max_priority: u8,
-    ) -> Result<Self, EngineError> {
-        let eligible: HashSet<String> = config
-            .modules
-            .iter()
-            .filter(|entry| entry.enabled)
-            .filter_map(|entry| {
-                all_modules.get(&entry.id).and_then(|module| {
-                    module
-                        .metadata()
-                        .effective_inline_priority()
-                        .filter(|priority| *priority <= max_priority)
-                        .map(|_| entry.id.clone())
-                })
-            })
-            .collect();
-
-        let filtered_modules = config
-            .modules
-            .iter()
-            .filter(|entry| !entry.enabled || eligible.contains(&entry.id))
-            .cloned()
-            .collect();
-        let filtered_config = PipelineConfig {
-            version: config.version,
-            modules: filtered_modules,
-            verdict_config: config.verdict_config.clone(),
-        };
-
-        let filtered_registry: HashMap<String, Arc<dyn SecurityModule>> = all_modules
-            .iter()
-            .filter(|(id, _)| eligible.contains(id.as_str()))
-            .map(|(id, module)| (id.clone(), Arc::clone(module)))
-            .collect();
-
-        let omitted_inline_modules: HashSet<String> = config
-            .modules
-            .iter()
-            .filter(|entry| !eligible.contains(&entry.id))
-            .map(|entry| entry.id.clone())
-            .collect();
-
-        info!(
-            selected = ?eligible,
-            max_priority,
-            "Built bounded MTA inline pipeline; deferred modules stay in full pipeline"
-        );
-        Self::build_with_inline_omissions(
-            &filtered_registry,
-            &filtered_config,
-            &omitted_inline_modules,
-        )
-    }
-
-    /// Build the orchestrator from registered modules and pipeline config.
-    /// Validates no cycles exist in the dependency graph.
+    /// Build the configured detector graph for passive and SMTP analysis.
     pub fn build(
         all_modules: &HashMap<String, Arc<dyn SecurityModule>>,
         config: &PipelineConfig,
-    ) -> Result<Self, EngineError> {
-        Self::build_with_inline_omissions(all_modules, config, &HashSet::new())
-    }
-
-    fn build_with_inline_omissions(
-        all_modules: &HashMap<String, Arc<dyn SecurityModule>>,
-        config: &PipelineConfig,
-        omitted_inline_modules: &HashSet<String>,
     ) -> Result<Self, EngineError> {
         const OPTIONAL_EXTERNAL_MODULES: &[&str] =
             &["av_eml_scan", "av_attach_scan", "sandbox_scan"];
@@ -280,17 +224,15 @@ impl PipelineOrchestrator {
                 .clone();
             let condition = conditions.get(id).cloned();
             let meta = module.metadata();
-            // The inline aggregate represents the selected bounded tier, so
-            // configured detectors omitted by the priority filter are not
-            // prerequisites for its verdict node. Explicit verdict conditions
-            // are added below and remain required.
+            // The aggregate node waits for active detectors. Disabling an
+            // optional detector does not make the aggregate itself inapplicable.
+            // Explicit configured dependencies remain required for every node.
             let mut required_dependencies = meta
                 .depends_on
                 .iter()
                 .filter(|dependency| {
                     dependency.as_str() != "*"
-                        && !(id.as_str() == "verdict"
-                            && omitted_inline_modules.contains(*dependency))
+                        && !(id.as_str() == "verdict" && !enabled.contains(*dependency))
                 })
                 .cloned()
                 .collect::<HashSet<_>>();
@@ -372,6 +314,7 @@ impl PipelineOrchestrator {
             roots,
             node_count,
             global_timeout: Duration::from_secs(90),
+            cpu_slots: Arc::new(Semaphore::new(num_cpus::get().max(1))),
         })
     }
 
@@ -421,11 +364,11 @@ impl PipelineOrchestrator {
 
         // Completion channel.
         let (done_tx, mut done_rx) = mpsc::channel::<NodeIndex>(self.node_count);
-        let mut join_handles = Vec::with_capacity(self.node_count);
+        let mut tasks = JoinSet::new();
 
         // Seed root nodes
         for &root_idx in &self.roots {
-            join_handles.push(self.spawn_node(root_idx, ctx, &done_tx));
+            tasks.spawn(self.node_task(root_idx, ctx, &done_tx));
         }
 
         // Event loop
@@ -453,7 +396,7 @@ impl PipelineOrchestrator {
                         let prev = pending[succ_idx.index()].fetch_sub(1, Ordering::AcqRel);
                         debug_assert!(prev > 0, "pending underflow for node {}", succ_idx.index());
                         if prev == 1 {
-                            join_handles.push(self.spawn_node(succ_idx, ctx, &done_tx));
+                            tasks.spawn(self.node_task(succ_idx, ctx, &done_tx));
                         }
                     }
                 }
@@ -472,9 +415,7 @@ impl PipelineOrchestrator {
         }
 
         if timed_out {
-            for handle in &join_handles {
-                handle.abort();
-            }
+            tasks.abort_all();
         }
 
         let results = ctx.module_results().await;
@@ -511,12 +452,12 @@ impl PipelineOrchestrator {
 
     /// CPU-bound modules are dispatched to the blocking thread pool via
     /// `spawn_blocking`, keeping async worker threads free for I/O modules.
-    fn spawn_node(
+    fn node_task(
         &self,
         node_idx: NodeIndex,
         ctx: &SecurityContext,
         done_tx: &mpsc::Sender<NodeIndex>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> impl Future<Output = ()> + Send + 'static {
         let node = &self.graph[node_idx];
         let module_id = node.module_id.clone();
         let module = node.module.clone();
@@ -524,10 +465,11 @@ impl PipelineOrchestrator {
         let condition = node.condition.clone();
         let required_dependencies = node.required_dependencies.clone();
         let cpu_bound = node.cpu_bound;
+        let cpu_slots = Arc::clone(&self.cpu_slots);
         let ctx = ctx.clone();
         let done_tx = done_tx.clone();
 
-        tokio::spawn(async move {
+        async move {
             let start = Instant::now();
 
             // Conditional execution check
@@ -562,6 +504,9 @@ impl PipelineOrchestrator {
                         "execution_status": "dependency_unavailable",
                         "missing_dependency": dependency,
                     });
+                } else {
+                    skipped_result.details =
+                        serde_json::json!({"execution_status": "not_applicable"});
                 }
                 ctx.insert_result(skipped_result).await;
                 let _ = done_tx.send(node_idx).await;
@@ -578,8 +523,20 @@ impl PipelineOrchestrator {
                 tokio::time::timeout(timeout, async {
                     // A panicking module surfaces here as a JoinError, which is
                     // converted into a module failure below - done_tx still fires.
-                    tokio::task::spawn_blocking(move || handle.block_on(m.analyze(&c)))
+                    let permit = cpu_slots
+                        .acquire_owned()
                         .await
+                        .map_err(|_| EngineError::Other("CPU worker pool closed".into()))?;
+                    let mut task = JoinSet::new();
+                    task.spawn_blocking(move || {
+                        // Running native work cannot be cancelled on timeout.
+                        // Its permit follows the actual work until it exits.
+                        let _permit = permit;
+                        handle.block_on(m.analyze(&c))
+                    });
+                    task.join_next()
+                        .await
+                        .expect("one blocking task")
                         .unwrap_or_else(|e| {
                             Err(EngineError::Other(format!("spawn_blocking join: {e}")))
                         })
@@ -653,7 +610,7 @@ impl PipelineOrchestrator {
 
             ctx.insert_result(module_result).await;
             let _ = done_tx.send(node_idx).await;
-        })
+        }
     }
 
     /// Check whether a node should execute (conditions + module predicate).
@@ -749,6 +706,7 @@ mod tests {
         should_run_val: bool,
         fails: bool,
         panics: bool,
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         /// Monotonic counter: records the order in which modules complete.
         completion_order: Arc<AtomicU64>,
     }
@@ -777,6 +735,7 @@ mod tests {
                 should_run_val: true,
                 fails: false,
                 panics: false,
+                gate: None,
                 completion_order,
             }
         }
@@ -814,6 +773,10 @@ mod tests {
         }
 
         async fn analyze(&self, _ctx: &SecurityContext) -> Result<ModuleResult, EngineError> {
+            if let Some((started, finish)) = &self.gate {
+                started.notify_one();
+                finish.notified().await;
+            }
             tokio::time::sleep(self.delay).await;
             self.completion_order.fetch_add(1, Ordering::SeqCst);
             if self.panics {
@@ -847,6 +810,74 @@ mod tests {
         let ctx = test_ctx();
         let results = orch.execute(&ctx).await;
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn composite_waits_for_every_active_detector_including_external_scanners() {
+        use crate::modules::verdict_module::VerdictModule;
+
+        let verdict = VerdictModule::new();
+        let defaults = PipelineConfig::default();
+        let detectors: HashSet<_> = defaults
+            .modules
+            .iter()
+            .map(|m| &m.id)
+            .filter(|id| id.as_str() != "verdict")
+            .collect();
+        assert_eq!(
+            verdict.metadata().depends_on.iter().collect::<HashSet<_>>(),
+            detectors
+        );
+
+        let mut modules: HashMap<String, Arc<dyn SecurityModule>> = HashMap::new();
+        modules.insert("verdict".into(), Arc::new(verdict));
+        let scanners = ["av_eml_scan", "av_attach_scan", "sandbox_scan"];
+        let mut config = make_config(vec![module_cfg("verdict")]);
+        for id in scanners {
+            modules.insert(
+                id.into(),
+                Arc::new(MockModule::new(
+                    id,
+                    vec![],
+                    Duration::from_millis(1),
+                    Arc::new(AtomicU64::new(0)),
+                )),
+            );
+            config.modules.push(module_cfg(id));
+        }
+        for id in scanners {
+            let graph = PipelineOrchestrator::build(&modules, &config).unwrap();
+            let verdict_node = graph
+                .graph
+                .node_indices()
+                .find(|i| graph.graph[*i].module_id == "verdict")
+                .unwrap();
+            let dependencies = graph
+                .graph
+                .neighbors_directed(verdict_node, petgraph::Direction::Incoming)
+                .map(|i| graph.graph[i].module_id.as_str())
+                .collect::<HashSet<_>>();
+            let expected = modules
+                .keys()
+                .map(String::as_str)
+                .filter(|id| *id != "verdict")
+                .collect::<HashSet<_>>();
+            assert_eq!(dependencies, expected);
+            let outcome = graph.execute_outcome(&test_ctx()).await;
+            let summary = &outcome.results["verdict"].details;
+            let reported = summary["pillar_summary"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["module_id"].as_str().unwrap())
+                .collect::<HashSet<_>>();
+            assert_eq!(reported, expected);
+            assert_eq!(
+                summary["total_modules"].as_u64(),
+                Some(expected.len() as u64)
+            );
+            modules.remove(id);
+        }
     }
 
     #[test]
@@ -1424,6 +1455,41 @@ mod tests {
                 1,
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_cpu_inspection_holds_capacity_until_native_work_finishes() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let count = Arc::new(AtomicU64::new(0));
+        let mut module =
+            MockModule::new("cpu", vec![], Duration::ZERO, count.clone()).with_cpu_bound();
+        module.gate = Some((started.clone(), finish.clone()));
+        let mut modules: HashMap<String, Arc<dyn SecurityModule>> = HashMap::new();
+        modules.insert("cpu".into(), Arc::new(module));
+        let mut orch =
+            PipelineOrchestrator::build(&modules, &make_config(vec![module_cfg("cpu")])).unwrap();
+        orch.cpu_slots = Arc::new(Semaphore::new(1));
+        let orch = Arc::new(orch);
+
+        let first = tokio::spawn({
+            let orch = orch.clone();
+            async move { orch.execute(&test_ctx()).await }
+        });
+        started.notified().await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let second = orch
+            .execute_with_timeout(&test_ctx(), Duration::from_millis(15))
+            .await;
+        // Unblock the native call before asserting so a failing test can exit.
+        finish.notify_one();
+        assert!(second.timed_out);
+        let _recovered = tokio::time::timeout(Duration::from_secs(2), orch.cpu_slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

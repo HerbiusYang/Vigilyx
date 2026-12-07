@@ -124,7 +124,7 @@ pub struct HttpPipelineStats {
 pub struct SmtpPipelineStats {
     /// Fully restored non-encrypted SMTP emails.
     pub smtp_restored_ok: CacheLineCounter,
-    /// Restored SMTP emails with TCP gaps (marked incomplete).
+    /// Restored SMTP emails whose transport or parsed MIME content was incomplete.
     pub smtp_restored_with_gaps: CacheLineCounter,
     /// MIME parsing failed after DATA termination.
     pub smtp_mime_parse_failed: CacheLineCounter,
