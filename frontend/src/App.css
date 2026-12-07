@@ -4195,6 +4195,21 @@ body.dashboard-page .db-card::after {
   gap: 12px;
   min-width: 0;
 }
+.db-delivery-risk-window-select {
+  margin-left: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.db-delivery-risk-window-select:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
 .db-delivery-risk-detail-trigger {
   margin: 0;
   padding: 0;
@@ -11367,6 +11382,197 @@ tr.chain-detail-row > td {
 .sec-stat-lbl {
   font-size: 12px;
   color: var(--text-tertiary);
+}
+
+/* Automatic semantic intent model overview */
+.sec-semantic-model-card {
+  overflow: hidden;
+}
+
+.sec-semantic-model-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.sec-semantic-model-header h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.sec-semantic-model-header p {
+  margin: 4px 0 0;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.sec-semantic-model-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sec-semantic-model-status-dot,
+.sec-semantic-event-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.sec-semantic-model-meta {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin: 0 0 var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-muted);
+}
+
+.sec-semantic-model-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sec-semantic-model-meta span {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.sec-semantic-model-meta strong {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sec-semantic-model-empty {
+  padding: var(--space-3) 0 0;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.sec-semantic-event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sec-semantic-event {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border-muted);
+}
+
+.sec-semantic-event-dot {
+  margin-top: 5px;
+}
+
+.sec-semantic-event-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.sec-semantic-event-title,
+.sec-semantic-event-detail {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sec-semantic-event-title strong {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sec-semantic-event-title span,
+.sec-semantic-event-detail {
+  font-size: 11px;
+}
+
+.sec-semantic-event-flag {
+  padding: 1px 5px;
+  border: 1px solid rgba(249, 115, 22, 0.32);
+  border-radius: var(--radius-sm);
+  color: #f97316 !important;
+  background: rgba(249, 115, 22, 0.10);
+  font-size: 10px !important;
+  font-weight: 600;
+}
+
+.sec-semantic-event-detail {
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.sec-semantic-event-detail span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sec-semantic-event-reason {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sec-semantic-event-score {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 0;
+  min-width: 54px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.sec-semantic-event-score span {
+  color: var(--text-tertiary);
+  font-size: 10px;
+}
+
+.sec-semantic-event-score small {
+  margin-top: 2px;
+  color: var(--text-tertiary);
+  font-family: inherit;
+  font-size: 10px;
+}
+
+@media (max-width: 720px) {
+  .sec-semantic-model-meta {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sec-semantic-model-header {
+    flex-direction: column;
+  }
 }
 
 /* Threat distribution bar */

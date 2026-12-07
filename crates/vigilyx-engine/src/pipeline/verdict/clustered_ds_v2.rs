@@ -346,22 +346,26 @@ pub(super) fn aggregate_clustered_ds_v2(
     use super::{evidence_clusters::normalize_results, risk_constraints as policy};
     let now = Utc::now();
     let normalized = normalize_results(session, results, config);
-    let allowed = super::evidence_clusters::actionable_fusion_categories(results, config);
-    let identity_policy = review_policy("identity_review_policy_v2", 0.40);
-    let mut governed = results.clone();
-    for result in governed.values_mut() {
-        let module = result.module_id.clone();
-        result.categories.retain(|category| {
-            is_context_only(category)
-                || allowed.contains(&(module.clone(), category.clone()))
-                || identity_policy.as_ref().is_some_and(|policy| {
-                    policy.enabled
-                        && policy
-                            .triggers
-                            .get(&module)
-                            .is_some_and(|categories| categories.contains(category))
-                })
-        });
+    // Only category lists change during admission. An empty list is already
+    // the filtered result, regardless of the configured policy.
+    let mut governed = std::borrow::Cow::Borrowed(results);
+    if results.values().any(|result| !result.categories.is_empty()) {
+        let allowed = super::evidence_clusters::actionable_fusion_categories(results, config);
+        let identity_policy = review_policy("identity_review_policy_v2", 0.40);
+        for result in governed.to_mut().values_mut() {
+            let module = &result.module_id;
+            result.categories.retain(|category| {
+                is_context_only(category)
+                    || allowed.contains(&(module.clone(), category.clone()))
+                    || identity_policy.as_ref().is_some_and(|policy| {
+                        policy.enabled
+                            && policy
+                                .triggers
+                                .get(module)
+                                .is_some_and(|categories| categories.contains(category))
+                    })
+            });
+        }
     }
     let mut model = evaluate_model(session, &governed, config);
     let mut clusters = normalized.clusters.clone();
@@ -398,10 +402,15 @@ pub(super) fn aggregate_clustered_ds_v2(
     }
     model.risk_constrained = scenario_risk;
     apply_identity_review_policy(&mut model, results);
-    if let Some(policy) = review_policy("semantic_intent_review_policy_v2", 0.40) {
+    if let Some(mut policy) = review_policy("semantic_intent_review_policy_v2", 0.40) {
+        // Always enforce corroboration and DSN/auto-reply suppression for the
+        // semantic intent review floor even if an older DB seed omits the flags.
+        policy.require_corroboration = true;
+        policy.suppress_on_dsn_or_auto_reply = true;
         apply_review_minimum(
             &mut model,
             results,
+            Some(&normalized.scenario),
             &policy,
             "semantic_intent_review_minimum",
         );
@@ -410,6 +419,7 @@ pub(super) fn aggregate_clustered_ds_v2(
         apply_review_minimum(
             &mut model,
             results,
+            Some(&normalized.scenario),
             &policy,
             "recipient_targeting_review_minimum",
         );
@@ -500,6 +510,10 @@ struct IdentityReviewPolicy {
     enabled: bool,
     minimum_risk: f64,
     triggers: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    require_corroboration: bool,
+    #[serde(default)]
+    suppress_on_dsn_or_auto_reply: bool,
 }
 
 fn review_policy(name: &str, minimum_allowed: f64) -> Option<IdentityReviewPolicy> {
@@ -526,17 +540,94 @@ fn apply_identity_review_policy(
     results: &HashMap<String, ModuleResult>,
 ) {
     if let Some(policy) = review_policy("identity_review_policy_v2", 0.40) {
-        apply_review_minimum(model, results, &policy, "operator_identity_review_minimum");
+        apply_review_minimum(
+            model,
+            results,
+            None,
+            &policy,
+            "operator_identity_review_minimum",
+        );
     }
+}
+
+/// Whether a category from a non-semantic module constitutes an independent
+/// risk/lure/anomaly observation capable of corroborating `semantic_intent_model`.
+/// Excludes pure coverage gaps, gateway banners, missing auth diagnostics, and
+/// first-contact novelty so legitimate financial/business emails stay Safe.
+fn is_corroborating_non_semantic_category(category: &str) -> bool {
+    !category.starts_with("gateway_")
+        && !matches!(
+            category,
+            "dkim_unverified"
+                | "no_auth_results"
+                | "untrusted_auth_results"
+                | "no_received"
+                | "first_contact"
+                | "attachment_inspection_limited"
+                | "unsupported_container"
+                | "encrypted_attachment"
+                | "encrypted_archive"
+                | "encrypted_pdf"
+                | "ocr_unavailable"
+                | "scan_incomplete"
+                | "inspection_limited"
+                | "sandbox_url_network_observed"
+                | "missing_content_type"
+                | "missing_from"
+                | "missing_to"
+                | "empty_subject"
+                | "empty_body_observed"
+                | "image_only_layout_observed"
+                | "html_visual_text_uncovered"
+                | "html_external_visual_unresolved"
+                | "no_recipients"
+                | "recipient_metadata_incomplete"
+                | "bank_account_detected"
+                | "financial_entity"
+                | "amount_reference"
+                | "long_url"
+                | "long_domain"
+                | "deep_subdomain"
+                | "excessive_links"
+                | "repetitive_template_text"
+                | "semantic_ai_inspection_limited"
+        )
+}
+
+fn has_independent_corroboration(
+    results: &HashMap<String, ModuleResult>,
+    policy: &IdentityReviewPolicy,
+) -> bool {
+    results.values().any(|r| {
+        if r.module_id == "verdict"
+            || r.module_id == "domain_verify"
+            || policy.triggers.contains_key(&r.module_id)
+        {
+            return false;
+        }
+        r.categories.iter().any(|category| {
+            is_corroborating_non_semantic_category(category)
+                && (r.threat_level > ThreatLevel::Safe || category == "generic_lure_observed")
+        })
+    })
 }
 
 fn apply_review_minimum(
     model: &mut FusionModelResult,
     results: &HashMap<String, ModuleResult>,
+    scenario: Option<&super::evidence_clusters::ScenarioContext>,
     policy: &IdentityReviewPolicy,
     id: &str,
 ) {
     if !policy.enabled {
+        return;
+    }
+    if policy.suppress_on_dsn_or_auto_reply
+        && scenario.is_some_and(|s| s.dsn_like_system_mail || s.auto_reply_like)
+    {
+        return;
+    }
+    if policy.require_corroboration && !has_independent_corroboration(results, policy) {
         return;
     }
     let basis: BTreeSet<String> = results
@@ -959,11 +1050,11 @@ fn detection_principle(module_id: &str) -> &'static str {
         "link_scan" | "link_content" | "html_scan" | "html_pixel_art" | "attach_qr_scan" => {
             "static_link_structure"
         }
-        "domain_verify" | "header_scan" | "identity_anomaly" => "identity_or_authentication",
-        "transaction_correlation" => "transaction_semantics",
-        "semantic_scan" | "content_scan" | "toad_detect" | "prompt_injection_scan" => {
-            "message_semantics"
+        "domain_verify" | "domain_impersonation" | "header_scan" | "identity_anomaly" => {
+            "identity_or_authentication"
         }
+        "transaction_correlation" => "transaction_semantics",
+        "semantic_scan" | "content_scan" | "prompt_injection_scan" => "message_semantics",
         "attach_scan" | "attach_content" | "rmm_detect" => "static_payload",
         "mime_scan" | "anomaly_detect" => "delivery_structure",
         _ => "detector_observation",
@@ -973,6 +1064,7 @@ fn detection_principle(module_id: &str) -> &'static str {
 fn cluster_for(module_id: &str, category: &str) -> Option<V2Cluster> {
     match module_id {
         "domain_verify" => None,
+        "domain_impersonation" => Some(V2Cluster::SenderIdentityAuthenticity),
         "identity_anomaly" | "aitm_detect" => Some(V2Cluster::SenderIdentityAuthenticity),
         "header_scan" => {
             if category == "gateway_pre_classified" {
@@ -1017,10 +1109,20 @@ fn cluster_for(module_id: &str, category: &str) -> Option<V2Cluster> {
         | "url_sandbox_scan"
         | "process_sandbox_scan" => Some(V2Cluster::LinkAndHtmlDeception),
         "transaction_correlation" => Some(V2Cluster::BusinessSensitivity),
-        // Review-only classifier signal; see map_semantic_signal.
-        "semantic_scan" if category == crate::semantic::TEXT_CLASSIFIER_CATEGORY => None,
-        "content_scan" | "semantic_scan" | "toad_detect" | "prompt_injection_scan" => {
-            if contains_any(
+        // Review-only classifier/intent-model signals; `semantic_intent_model`
+        // enters only via corroboration-gated `semantic_intent_review_policy_v2`.
+        "semantic_scan"
+            if matches!(
+                category,
+                crate::semantic::TEXT_CLASSIFIER_CATEGORY | crate::semantic::INTENT_MODEL_CATEGORY
+            ) =>
+        {
+            None
+        }
+        "content_scan" | "semantic_scan" | "prompt_injection_scan" => {
+            if matches!(category, "invoice_spam" | "invoice_fraud") {
+                Some(V2Cluster::SocialEngineeringIntent)
+            } else if contains_any(
                 category,
                 &["payment", "invoice", "bank", "wallet", "financial", "bec"],
             ) {
@@ -1161,6 +1263,50 @@ mod tests {
     }
 
     #[test]
+    fn invoice_spam_is_low_risk_without_invoice_fraud_floor() {
+        let results = HashMap::from([(
+            "content_scan".to_string(),
+            result("content_scan", "invoice_spam", 0.52, 0.85, None),
+        )]);
+
+        let verdict =
+            aggregate_clustered_ds_v2(None, Uuid::new_v4(), &results, &VerdictConfig::default());
+        let fusion = verdict.fusion_details.as_ref().expect("fusion details");
+
+        assert_eq!(verdict.threat_level, ThreatLevel::Low);
+        assert!(fusion.risk_single >= 0.15);
+        assert!(fusion.risk_single < 0.40);
+        assert!(verdict.categories.contains(&"invoice_spam".to_string()));
+    }
+
+    #[test]
+    fn domain_impersonation_enters_identity_cluster_and_medium_floor() {
+        let results = HashMap::from([(
+            "domain_impersonation".to_string(),
+            result(
+                "domain_impersonation",
+                "domain_impersonation",
+                0.67,
+                0.86,
+                None,
+            ),
+        )]);
+
+        let verdict =
+            aggregate_clustered_ds_v2(None, Uuid::new_v4(), &results, &VerdictConfig::default());
+        let fusion = verdict.fusion_details.as_ref().expect("fusion details");
+
+        assert_eq!(verdict.threat_level, ThreatLevel::Medium);
+        assert!(fusion.risk_single >= 0.40);
+        assert!(
+            fusion
+                .engine_details
+                .iter()
+                .any(|detail| detail.engine_id == "sender_identity_authenticity")
+        );
+    }
+
+    #[test]
     fn native_aitm_compound_retains_strength_while_mfa_context_stays_weak() {
         for (category, expected) in [
             ("aitm_compound_platform_mfa", ThreatLevel::Medium),
@@ -1182,13 +1328,63 @@ mod tests {
 
     #[test]
     fn content_review_signals_require_medium_individually_and_together() {
-        for signals in [
-            vec![("semantic_scan", "semantic_intent_model")],
-            vec![("link_content", "recipient_in_url")],
-            vec![
-                ("semantic_scan", "semantic_intent_model"),
-                ("link_content", "recipient_in_url"),
-            ],
+        // Solo semantic_intent_model without non-semantic corroboration stays Safe
+        // (eliminates false positives on benign financial/personal mail).
+        let solo_semantic = HashMap::from([(
+            "semantic_scan".to_string(),
+            result("semantic_scan", "semantic_intent_model", 0.40, 0.55, None),
+        )]);
+        let solo_verdict = aggregate_clustered_ds_v2(
+            None,
+            Uuid::new_v4(),
+            &solo_semantic,
+            &VerdictConfig::default(),
+        );
+        assert_eq!(
+            solo_verdict.threat_level,
+            ThreatLevel::Safe,
+            "solo semantic_intent_model without corroboration must stay Safe"
+        );
+
+        // Diagnostic-only noise (e.g. dkim_unverified) must NOT corroborate semantic_intent_model.
+        let mut diag_header = result("header_scan", "dkim_unverified", 0.0, 0.85, None);
+        diag_header.threat_level = ThreatLevel::Safe;
+        let semantic_plus_diag = HashMap::from([
+            (
+                "semantic_scan".to_string(),
+                result("semantic_scan", "semantic_intent_model", 0.78, 0.80, None),
+            ),
+            ("header_scan".to_string(), diag_header),
+        ]);
+        let diag_verdict = aggregate_clustered_ds_v2(
+            None,
+            Uuid::new_v4(),
+            &semantic_plus_diag,
+            &VerdictConfig::default(),
+        );
+        assert_eq!(
+            diag_verdict.threat_level,
+            ThreatLevel::Safe,
+            "diagnostic-only categories must not corroborate semantic_intent_model"
+        );
+
+        // recipient_in_url alone AND corroborated semantic_intent_model require Medium.
+        for (signals, expected_review_votes) in [
+            (vec![("link_content", "recipient_in_url")], 1usize),
+            (
+                vec![
+                    ("semantic_scan", "semantic_intent_model"),
+                    ("link_content", "recipient_in_url"),
+                ],
+                2usize,
+            ),
+            (
+                vec![
+                    ("semantic_scan", "semantic_intent_model"),
+                    ("content_scan", "generic_lure_observed"),
+                ],
+                1usize,
+            ),
         ] {
             let results = signals
                 .iter()
@@ -1213,6 +1409,7 @@ mod tests {
                 apply_review_minimum(
                     &mut reviewed,
                     &results,
+                    None,
                     &review_policy(name, 0.40).unwrap(),
                     id,
                 );
@@ -1243,10 +1440,56 @@ mod tests {
                         )
                     })
                     .count(),
-                signals.len(),
+                expected_review_votes,
                 "duplicate categories must not create repeated review votes"
             );
         }
+    }
+
+    #[test]
+    fn test_semantic_intent_review_minimum_respects_dsn_suppression() {
+        let mut session = vigilyx_core::models::EmailSession::new(
+            vigilyx_core::models::Protocol::Smtp,
+            "192.0.2.10".to_string(),
+            2525,
+            "198.51.100.20".to_string(),
+            25,
+        );
+        session.mail_from =
+            Some("MAILER-DAEMON@gateway.example (Mail Delivery System)".to_string());
+        session.subject = Some("Undelivered Mail Returned to Sender".to_string());
+        session.content.headers = vec![
+            ("Return-Path".to_string(), "<>".to_string()),
+            (
+                "Content-Type".to_string(),
+                "multipart/report; report-type=delivery-status; boundary=\"b\"".to_string(),
+            ),
+            ("Auto-Submitted".to_string(), "auto-replied".to_string()),
+        ];
+        session.content.body_text =
+            Some("This is the mail system at host gateway.example. Undelivered mail.".to_string());
+
+        let results = HashMap::from([
+            (
+                "semantic_scan".to_string(),
+                result("semantic_scan", "semantic_intent_model", 0.78, 0.80, None),
+            ),
+            (
+                "content_scan".to_string(),
+                result("content_scan", "generic_lure_observed", 0.25, 0.70, None),
+            ),
+        ]);
+        let verdict = aggregate_clustered_ds_v2(
+            Some(&session),
+            Uuid::new_v4(),
+            &results,
+            &VerdictConfig::default(),
+        );
+        assert!(
+            verdict.threat_level < ThreatLevel::Medium,
+            "DSN system bounce must not be elevated to Medium by semantic_intent_review_minimum: {:?}",
+            verdict
+        );
     }
 
     #[test]

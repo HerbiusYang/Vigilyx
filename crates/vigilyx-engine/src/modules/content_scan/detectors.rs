@@ -1011,24 +1011,17 @@ pub(super) fn looks_like_benign_account_notice(
     }
 
     let subject = ctx.session.subject.as_deref().unwrap_or("");
-    let fallback_body = if body_hint.is_none() {
-        ctx.session
-            .content
-            .body_text
-            .as_deref()
-            .map(str::to_string)
-            .or_else(|| {
-                ctx.session
-                    .content
-                    .body_html
-                    .as_deref()
-                    .map(strip_html_tags)
-            })
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let body = body_hint.unwrap_or(&fallback_body);
+    let body = body_hint
+        .or(ctx.session.content.body_text.as_deref())
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            ctx.session
+                .content
+                .body_html
+                .as_deref()
+                .map(|html| Cow::Owned(strip_html_tags(html)))
+        })
+        .unwrap_or_default();
     let subject_norm = normalize_text(&subject.to_lowercase());
     let body_norm = normalize_text(&body.to_lowercase());
     let combined = format!("{subject_norm}\n{body_norm}");
@@ -1548,7 +1541,7 @@ pub(super) fn detect_gateway_banner(
     // warning and classification live in the richer HTML alternative.  Do
     // not let that transport representation hide an upstream verdict.
     let body_for_gw = match ctx.session.content.body_text.as_deref() {
-        Some(body_text) if body_text.chars().count() >= 80 => body_text.to_string(),
+        Some(body_text) if body_text.chars().nth(79).is_some() => Cow::Borrowed(body_text),
         Some(body_text) => ctx
             .session
             .content
@@ -1556,13 +1549,14 @@ pub(super) fn detect_gateway_banner(
             .as_deref()
             .map(strip_html_tags)
             .filter(|html| !html.trim().is_empty())
-            .unwrap_or_else(|| body_text.to_string()),
+            .map(Cow::Owned)
+            .unwrap_or(Cow::Borrowed(body_text)),
         None => ctx
             .session
             .content
             .body_html
             .as_deref()
-            .map(strip_html_tags)
+            .map(|html| Cow::Owned(strip_html_tags(html)))
             .unwrap_or_default(),
     };
 
@@ -2283,6 +2277,125 @@ fn has_dsn_account_suspension_collision(
 /// This merges original step 4 (body threat+action) and step 6 (subject-only
 /// fallback) into a single function.
 /// Adds `account_security_phishing` (+0.20~0.65 depending on domain trust).
+/// Detect root/short-path untrusted CTA links carrying an opaque high-entropy
+/// token query parameter (e.g. `https://unknown.example/?token=<36-char>`),
+/// commonly used by same-domain credential and storage-quota phishing kits.
+fn has_untrusted_opaque_token_cta_link(ctx: &SecurityContext) -> bool {
+    ctx.session.content.links.iter().any(|link| {
+        if !is_untrusted_clickable_link(ctx, &link.url) {
+            return false;
+        }
+        if link.text.as_deref().is_some_and(|text| {
+            let lower = text.to_lowercase();
+            lower.contains("unsubscribe")
+                || lower.contains("退订")
+                || lower.contains("退訂")
+                || lower.contains("取消订阅")
+                || lower.contains("取消訂閱")
+        }) {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(&link.url) else {
+            return false;
+        };
+        let path = parsed.path().to_ascii_lowercase();
+        if path.contains("unsubscribe") || path.contains("optout") || path.contains("opt-out") {
+            return false;
+        }
+        let trimmed_path = path.trim_matches('/');
+        let short_cta_path = trimmed_path.is_empty()
+            || matches!(
+                trimmed_path,
+                "index.html"
+                    | "index.htm"
+                    | "index.php"
+                    | "verify"
+                    | "auth"
+                    | "login"
+                    | "confirm"
+                    | "check"
+                    | "portal"
+                    | "mailbox"
+                    | "account"
+            );
+        if !short_cta_path {
+            return false;
+        }
+        parsed.query_pairs().any(|(key, value)| {
+            let key_lower = key.to_ascii_lowercase();
+            matches!(
+                key_lower.as_str(),
+                "token" | "auth" | "ticket" | "verify" | "session" | "key" | "t"
+            ) && value.len() >= 16
+                && value.bytes().any(|b| b.is_ascii_alphabetic())
+                && value.bytes().any(|b| b.is_ascii_digit())
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+    })
+}
+
+fn has_opaque_token_account_context(ctx: &SecurityContext, subject: &str, body: &str) -> bool {
+    let link_texts = ctx
+        .session
+        .content
+        .links
+        .iter()
+        .filter_map(|link| link.text.as_deref())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let combined = normalize_text(&format!("{subject}\n{body}\n{link_texts}").to_lowercase());
+    let compact = compact_detection_view(&combined);
+    let has_account_context = [
+        "邮箱",
+        "郵箱",
+        "账户",
+        "帳戶",
+        "账号",
+        "賬號",
+        "存储空间",
+        "存儲空間",
+        "扩容",
+        "擴容",
+        "安全验证",
+        "安全驗證",
+        "安全核验",
+        "安全核驗",
+        "邮件处理",
+        "郵件處理",
+        "邮件收发",
+        "郵件收發",
+        "mailbox",
+        "storage",
+        "quota",
+        "security verification",
+        "verify your account",
+    ]
+    .iter()
+    .any(|term| combined.contains(term) || compact.contains(term));
+    if !has_account_context {
+        return false;
+    }
+    has_recipient_directed_action(&combined)
+        || [
+            "立即处理",
+            "立即處理",
+            "立即领取",
+            "立即領取",
+            "立即验证",
+            "立即驗證",
+            "立即扩容",
+            "立即擴容",
+            "尽快处理",
+            "盡快處理",
+            "verify now",
+            "confirm now",
+        ]
+        .iter()
+        .any(|term| combined.contains(term) || compact.contains(term))
+}
+
 pub(super) fn detect_account_security_phishing(
     ctx: &SecurityContext,
     body_for_cross: Option<&str>,
@@ -2664,22 +2777,30 @@ pub(super) fn detect_account_security_phishing(
                             || urgent_account_anomaly_request)
                 })
             });
+        let has_opaque_token_cta_lure = !sender_is_well_known
+            && has_untrusted_opaque_token_cta_link(ctx)
+            && has_opaque_token_account_context(
+                ctx,
+                ctx.session.subject.as_deref().unwrap_or_default(),
+                &account_actionable_body,
+            );
         if (has_local_account_lure && has_untrusted_account_destination)
             || has_high_consequence_no_link_account_lure
+            || has_opaque_token_cta_lure
         {
             // DomainSendAccountSecurity email - according toDomainTrusted
             // TrustedDomain (if microsoft.com) possibly ofSecurity, Low
             // Unknown/randomDomain (if damuzhisofa.com) Phishing
             let domain_str = sender_domain.as_deref().unwrap_or("");
             let is_well_known = crate::modules::link_scan::is_well_known_safe_domain(domain_str);
-            let phish_score = if has_untrusted_account_destination {
+            let phish_score = if has_untrusted_account_destination || has_opaque_token_cta_lure {
                 if is_well_known { 0.30 } else { 0.65 }
             } else {
                 0.40
             };
             *total_score += phish_score;
             categories.push("account_security_phishing".to_string());
-            if has_untrusted_account_destination {
+            if has_untrusted_account_destination || has_opaque_token_cta_lure {
                 threat_actions::record_account_actions(
                     ctx,
                     phish_score,
@@ -2688,6 +2809,7 @@ pub(super) fn detect_account_security_phishing(
                         let raw = text.to_lowercase();
                         (segment_has_threat(&normalized) && segment_has_action(&normalized))
                             || (raw_segment_has_threat(&raw) && raw_segment_has_action(&raw))
+                            || has_opaque_token_cta_lure
                     },
                     qualified_threat_actions,
                 );
@@ -2696,6 +2818,11 @@ pub(super) fn detect_account_security_phishing(
                 description: if has_high_consequence_no_link_account_lure {
                     format!(
                         "外部发件域 {} 在同一收件人指向片段中要求账户身份/登录核验或联系支持，并以转账受限/短时冻结施压；未发现不可信链接",
+                        domain_str
+                    )
+                } else if has_opaque_token_cta_lure && !has_local_account_lure {
+                    format!(
+                        "外部发件域 {} 结合账户/邮箱存储或安全核验语境与不透明 token 跳转链接，符合单信号同域凭证钓鱼模式",
                         domain_str
                     )
                 } else {
@@ -7895,9 +8022,99 @@ pub(super) fn detect_text_qr_lure(
     });
 }
 
+/// Match a single ClickFix token with strict syntax/boundary semantics:
+/// - Non-ASCII (CJK) phrases retain anti-obfuscation compact matching.
+/// - ASCII tokens NEVER match via punctuation-stripped `compact` views
+///   (preventing `win+r` from matching `WINRAR`, `import(` from matching CSS
+///   `!important`, and `-e ` from matching the letter `e` in `<div>`).
+/// - Purely alphanumeric ASCII words require ASCII word boundaries on both sides.
+/// - Shell flags (`-e `, `-enc`) require a leading delimiter/whitespace boundary.
+fn clickfix_term_matches(haystack: &str, compact_haystack: &str, term: &str) -> bool {
+    let normalized = normalize_text(&term.to_lowercase());
+    if normalized.is_empty() {
+        return false;
+    }
+    if !normalized.is_ascii() {
+        if haystack.contains(normalized.as_str()) {
+            return true;
+        }
+        let compact: String = normalized.chars().filter(|c| c.is_alphanumeric()).collect();
+        return !compact.is_empty() && compact_haystack.contains(compact.as_str());
+    }
+
+    let bytes = haystack.as_bytes();
+    let needle = normalized.as_bytes();
+    let pure_word = normalized.bytes().all(|b| b.is_ascii_alphanumeric());
+    let starts_with_dash = normalized.starts_with('-');
+
+    for (start, _) in haystack.match_indices(normalized.as_str()) {
+        let end = start + needle.len();
+        let left_ok = if pure_word {
+            start == 0 || !bytes[start - 1].is_ascii_alphanumeric()
+        } else if starts_with_dash {
+            start == 0
+                || matches!(
+                    bytes[start - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b';' | b'|' | b'&'
+                )
+        } else {
+            true
+        };
+        let right_ok = if pure_word {
+            end == bytes.len() || !bytes[end].is_ascii_alphanumeric()
+        } else {
+            true
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Canonical deduplication key for ClickFix visible instruction synonyms so
+/// whitespace variants (`win+r` / `win + r`, `ctrl+v` / `ctrl + v`) count as
+/// one instruction rather than inflating `instruction_hits` to 2.
+fn canonical_clickfix_instruction_key(term: &str) -> String {
+    let lower = normalize_text(&term.to_lowercase());
+    if lower.is_ascii() {
+        lower.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        lower
+    }
+}
+
+/// Extract executable HTML script blocks and inline event handler attributes
+/// (`on*=...`) so `active_script_risk_ops` never matches CSS `style="!important"`
+/// or plain prose.
+fn extract_executable_html_script_surface(html_lower: &str) -> String {
+    static RE_SCRIPT_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<script\b[^>]*>(.*?)</script\s*>").expect("valid script block regex")
+    });
+    static RE_INLINE_HANDLER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?is)\bon[a-z]{3,20}\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+            .expect("valid inline handler regex")
+    });
+    let mut surface = String::new();
+    for cap in RE_SCRIPT_BLOCK.captures_iter(html_lower) {
+        if let Some(body) = cap.get(1) {
+            surface.push_str(body.as_str());
+            surface.push('\n');
+        }
+    }
+    for cap in RE_INLINE_HANDLER.captures_iter(html_lower) {
+        if let Some(body) = cap.get(1).or_else(|| cap.get(2)) {
+            surface.push_str(body.as_str());
+            surface.push('\n');
+        }
+    }
+    surface
+}
+
 /// Detect ClickFix-style command-paste pages by requiring visible user
-/// instructions, an active script operation, and a command/script payload.
-/// Each vocabulary is runtime JSON; no lure wording is embedded here.
+/// instructions, an active script operation (or shell command interpreter),
+/// and a command/script payload. Each vocabulary is runtime JSON; no lure
+/// wording is embedded here.
 pub(super) fn detect_clickfix_lure(
     ctx: &SecurityContext,
     body_for_cross: Option<&str>,
@@ -7914,20 +8131,36 @@ pub(super) fn detect_clickfix_lure(
     let (visible_normalized, visible_compact) = normalized_and_compact(&visible);
     let raw = normalize_text(&html.to_lowercase());
     let raw_compact = compact_detection_view(&raw);
+    let script_surface = normalize_text(&extract_executable_html_script_surface(&raw));
+    let script_compact = compact_detection_view(&script_surface);
     let md = module_data();
-    let instruction_hits = count_config_terms(
-        &visible_normalized,
-        &visible_compact,
-        md.get_list("clickfix_visible_instruction_terms"),
-    );
-    let active_hits = count_config_terms(&raw, &raw_compact, md.get_list("active_script_risk_ops"));
-    let payload_hits =
-        count_config_terms(&raw, &raw_compact, md.get_list("clickfix_payload_terms"));
-    let command_operation_hits = count_config_terms(
-        &raw,
-        &raw_compact,
-        md.get_list("clickfix_command_operation_terms"),
-    );
+
+    let mut matched_instruction_keys = std::collections::HashSet::new();
+    for term in md.get_list("clickfix_visible_instruction_terms") {
+        if clickfix_term_matches(&visible_normalized, &visible_compact, term) {
+            matched_instruction_keys.insert(canonical_clickfix_instruction_key(term));
+        }
+    }
+    let instruction_hits = matched_instruction_keys.len();
+
+    let active_hits = if script_surface.is_empty() {
+        0
+    } else {
+        md.get_list("active_script_risk_ops")
+            .iter()
+            .filter(|term| clickfix_term_matches(&script_surface, &script_compact, term))
+            .count()
+    };
+    let payload_hits = md
+        .get_list("clickfix_payload_terms")
+        .iter()
+        .filter(|term| clickfix_term_matches(&raw, &raw_compact, term))
+        .count();
+    let command_operation_hits = md
+        .get_list("clickfix_command_operation_terms")
+        .iter()
+        .filter(|term| clickfix_term_matches(&raw, &raw_compact, term))
+        .count();
     if instruction_hits < 2
         || payload_hits == 0
         || (active_hits == 0 && command_operation_hits == 0)

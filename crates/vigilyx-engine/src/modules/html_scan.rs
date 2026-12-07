@@ -918,28 +918,70 @@ impl SecurityModule for HtmlScanModule {
         // variants (jav&#97;script:, d&#97;ta:text/html) cannot slip through;
         // decoding never removes a literal raw occurrence, so raw hits are a
         // subset of decoded hits.
+        fn extract_js_uri_at(text: &str, start: usize) -> &str {
+            let slice = &text[start..];
+            let end = slice
+                .find(['"', '\'', '<', '>'])
+                .unwrap_or(slice.len().min(64));
+            &slice[..end]
+        }
+
         for pat in HTML_PATTERNS {
             let pat_lower = pat.pattern.to_lowercase();
-            let count = entity_decoded_lower.matches(&pat_lower).count();
+            let count = if pat_lower == "javascript:" {
+                entity_decoded_lower
+                    .match_indices(&pat_lower)
+                    .filter(|(idx, _)| {
+                        !crate::modules::common::is_benign_noop_javascript_uri(extract_js_uri_at(
+                            &entity_decoded_lower,
+                            *idx,
+                        ))
+                    })
+                    .count()
+            } else {
+                entity_decoded_lower.matches(&pat_lower).count()
+            };
             if count > 0 {
                 total_score += pat.severity * count as f64;
                 categories.push(pat.category.to_string());
 
-                let snippet = if let Some(idx) = html_lower.find(&pat_lower) {
+                let snippet = if let Some(idx) =
+                    html_lower.match_indices(&pat_lower).find_map(|(idx, _)| {
+                        if pat_lower != "javascript:"
+                            || !crate::modules::common::is_benign_noop_javascript_uri(
+                                extract_js_uri_at(&html_lower, idx),
+                            )
+                        {
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    }) {
                     let snip_start = idx.saturating_sub(20);
                     let snip_end = (idx + pat_lower.len() + 40).min(body_html.len());
                     Some(utf8_safe_slice(body_html, snip_start, snip_end))
                 } else {
                     // Entity-form hit: the raw body has no literal occurrence,
                     // so take the snippet from the decoded view (UTF-8 safe).
-                    entity_decoded_lower.find(&pat_lower).and_then(|idx| {
-                        entity_decoded
-                            .get(
-                                idx.saturating_sub(20)
-                                    ..(idx + pat_lower.len() + 40).min(entity_decoded.len()),
-                            )
-                            .map(str::to_string)
-                    })
+                    entity_decoded_lower
+                        .match_indices(&pat_lower)
+                        .find_map(|(idx, _)| {
+                            if pat_lower != "javascript:"
+                                || !crate::modules::common::is_benign_noop_javascript_uri(
+                                    extract_js_uri_at(&entity_decoded_lower, idx),
+                                )
+                            {
+                                entity_decoded
+                                    .get(
+                                        idx.saturating_sub(20)
+                                            ..(idx + pat_lower.len() + 40)
+                                                .min(entity_decoded.len()),
+                                    )
+                                    .map(str::to_string)
+                            } else {
+                                None
+                            }
+                        })
                 };
 
                 evidence.push(Evidence {
@@ -1226,7 +1268,17 @@ impl SecurityModule for HtmlScanModule {
         // pseudo-protocol, which is a hallmark of malicious payload delivery.
         // Matches run on the numeric-entity-decoded view so that
         // href="jav&#97;script:..." cannot evade the attribute matcher.
-        let js_href_hits: Vec<_> = JS_HREF_RE.find_iter(&numeric_decoded).collect();
+        let js_href_hits: Vec<_> = JS_HREF_RE
+            .find_iter(&numeric_decoded)
+            .filter(|m| {
+                let tail = &numeric_decoded[m.end()..];
+                let end = tail
+                    .find(['"', '\'', '<', '>'])
+                    .unwrap_or(tail.len().min(64));
+                let full_uri = format!("javascript:{}", &tail[..end]);
+                !crate::modules::common::is_benign_noop_javascript_uri(&full_uri)
+            })
+            .collect();
         if !js_href_hits.is_empty() {
             total_score += 0.15 * js_href_hits.len().min(3) as f64;
             categories.push("javascript_protocol_href".to_string());
@@ -1854,6 +1906,21 @@ mod tests {
             !result.categories.contains(&"redirect".to_string()),
             "escaped meta example must not be treated as a real refresh tag: {:?}",
             result.categories
+        );
+    }
+
+    #[test]
+    fn test_benign_javascript_void_zero_placeholder_does_not_flag_xss() {
+        let result = analyze_html(
+            r#"<a href="javascript: void(0)" style="cursor: none;">Newsletter button</a><a href="javascript:;">Divider</a>"#,
+        );
+        assert!(
+            !result.categories.contains(&"xss".to_string())
+                && !result
+                    .categories
+                    .contains(&"javascript_protocol_href".to_string()),
+            "inert javascript:void(0) placeholder links must not trigger xss/javascript_protocol_href: {:?}",
+            result
         );
     }
 }

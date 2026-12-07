@@ -16,6 +16,46 @@ use crate::VigilDb;
 const DELIVERY_CHAIN_WINDOW: Duration = Duration::minutes(15);
 const DELIVERY_FINGERPRINT_REKEY_MIGRATION: &str = "124_delivery_fingerprint_v3_topology";
 
+/// Optional time-window scope for Dashboard delivery-chain comparison queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeliveryStatsWindow {
+    #[default]
+    AllHistory,
+    Days30,
+    Days7,
+    Hours24,
+}
+
+impl DeliveryStatsWindow {
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim).filter(|v| !v.is_empty()) {
+            None | Some("all") | Some("all_history") => Some(Self::AllHistory),
+            Some("30d") => Some(Self::Days30),
+            Some("7d") => Some(Self::Days7),
+            Some("24h") => Some(Self::Hours24),
+            Some(_) => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllHistory => "all_history",
+            Self::Days30 => "30d",
+            Self::Days7 => "7d",
+            Self::Hours24 => "24h",
+        }
+    }
+
+    pub fn lookback_seconds(self) -> Option<i64> {
+        match self {
+            Self::AllHistory => None,
+            Self::Days30 => Some(30 * 24 * 3600),
+            Self::Days7 => Some(7 * 24 * 3600),
+            Self::Hours24 => Some(24 * 3600),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryRiskDetailKind {
     FirstHop,
@@ -656,18 +696,41 @@ impl VigilDb {
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<DeliveryRiskDetailItem>, u64)> {
-        self.list_delivery_risk_details_with_terminal_override(
+        self.list_delivery_risk_details_with_terminal_override_and_window(
             kind,
             server_ip,
             snapshot_at,
             limit,
             offset,
             None,
+            DeliveryStatsWindow::AllHistory,
         )
         .await
     }
 
-    async fn list_delivery_risk_details_with_terminal_override(
+    pub async fn list_delivery_risk_details_with_window(
+        &self,
+        kind: DeliveryRiskDetailKind,
+        server_ip: Option<&str>,
+        snapshot_at: &str,
+        limit: u32,
+        offset: u32,
+        window: DeliveryStatsWindow,
+    ) -> Result<(Vec<DeliveryRiskDetailItem>, u64)> {
+        self.list_delivery_risk_details_with_terminal_override_and_window(
+            kind,
+            server_ip,
+            snapshot_at,
+            limit,
+            offset,
+            None,
+            window,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn list_delivery_risk_details_with_terminal_override_and_window(
         &self,
         kind: DeliveryRiskDetailKind,
         server_ip: Option<&str>,
@@ -675,7 +738,9 @@ impl VigilDb {
         limit: u32,
         offset: u32,
         terminal_override: Option<Vec<String>>,
+        window: DeliveryStatsWindow,
     ) -> Result<(Vec<DeliveryRiskDetailItem>, u64)> {
+        let lookback_secs: Option<f64> = window.lookback_seconds().map(|s| s as f64);
         let rows: Vec<DeliveryRiskDetailRow> = if kind.requires_node() {
             let server_ip = server_ip.context("server_ip is required for node detail")?;
             let use_runtime_terminal_config = terminal_override.is_none();
@@ -706,6 +771,11 @@ impl VigilDb {
                     SELECT c.chain_id, c.first_threat_level
                     FROM email_delivery_chains c
                     WHERE vigilyx_text_timestamptz(c.first_seen_at) <= $1::timestamptz
+                      AND (
+                          $7::DOUBLE PRECISION IS NULL
+                          OR vigilyx_text_timestamptz(c.first_seen_at)
+                             >= $1::timestamptz - make_interval(secs => $7::DOUBLE PRECISION)
+                      )
                       AND COALESCE((
                           SELECT MAX(vigilyx_text_timestamptz(last_hop.observed_at))
                           FROM email_delivery_hops last_hop
@@ -714,6 +784,12 @@ impl VigilDb {
                       ), vigilyx_text_timestamptz(c.first_seen_at)) <= $1::timestamptz - INTERVAL '30 seconds'
                       AND c.first_verdict_id IS NOT NULL
                       AND c.first_threat_level IN ('safe', 'low', 'medium', 'high', 'critical')
+                ), node_outbound_baseline AS MATERIALIZED (
+                    SELECT MIN(vigilyx_text_timestamptz(h.observed_at)) AS first_outbound_at
+                    FROM email_delivery_hops h
+                    WHERE h.client_ip = $3
+                      AND h.server_ip <> h.client_ip
+                      AND vigilyx_text_timestamptz(h.observed_at) <= $1::timestamptz
                 ), gateway_ips AS MATERIALIZED (
                     SELECT DISTINCT h.server_ip AS node_ip
                     FROM settled_chains c
@@ -728,6 +804,7 @@ impl VigilDb {
                     FROM settled_chains c
                     INNER JOIN email_delivery_hops h ON h.chain_id = c.chain_id
                     WHERE vigilyx_text_timestamptz(h.observed_at) <= $1::timestamptz
+                      AND h.server_ip = $3
                       AND h.server_ip IN (SELECT node_ip FROM gateway_ips)
                     GROUP BY h.chain_id, h.server_ip
 
@@ -740,6 +817,7 @@ impl VigilDb {
                     FROM settled_chains c
                     INNER JOIN email_delivery_hops h ON h.chain_id = c.chain_id
                     WHERE vigilyx_text_timestamptz(h.observed_at) <= $1::timestamptz
+                      AND h.client_ip = $3
                       AND h.client_ip IN (SELECT node_ip FROM gateway_ips)
                       AND h.server_ip <> h.client_ip
                     GROUP BY h.chain_id, h.client_ip
@@ -768,7 +846,19 @@ impl VigilDb {
                         )::TEXT AS observed_at,
                         c.first_threat_level,
                         blocked_evidence.session_id IS NOT NULL AS vendor_blocked_explicit,
-                        pass_evidence.session_id IS NOT NULL AS gateway_passed,
+                        pass_evidence.session_id IS NOT NULL AS hop_passed,
+                        COALESCE(input_evidence.terminal_rcpt_rejected, FALSE) AS terminal_rcpt_rejected,
+                        COALESCE(input_evidence.outbound_capture_incomplete, FALSE) AS outbound_capture_incomplete,
+                        COALESCE(
+                            input_evidence.observed_at < (
+                                (SELECT first_outbound_at FROM node_outbound_baseline) - INTERVAL '15 minutes'
+                            ),
+                            FALSE
+                        ) AS pre_outbound_mirror,
+                        (
+                            pass_evidence.session_id IS NOT NULL
+                            OR COALESCE(input_evidence.terminal_rcpt_rejected, FALSE)
+                        ) AS gateway_passed,
                         EXISTS (
                             SELECT 1
                             FROM email_delivery_hops terminal_hop
@@ -801,28 +891,42 @@ impl VigilDb {
                         LIMIT 1
                     ) pass_evidence ON TRUE
                     LEFT JOIN LATERAL (
-                        SELECT h.session_id, h.hop_index, vigilyx_text_timestamptz(h.observed_at) AS observed_at
+                        SELECT
+                            (ARRAY_AGG(h.session_id ORDER BY h.hop_index, vigilyx_text_timestamptz(h.observed_at)))[1] AS session_id,
+                            (ARRAY_AGG(h.hop_index ORDER BY h.hop_index, vigilyx_text_timestamptz(h.observed_at)))[1] AS hop_index,
+                            MIN(vigilyx_text_timestamptz(h.observed_at)) AS observed_at,
+                            BOOL_OR(h.terminal_rcpt_rejected) AS terminal_rcpt_rejected,
+                            BOOL_OR(h.outbound_capture_incomplete) AS outbound_capture_incomplete
                         FROM email_delivery_hops h
                         WHERE h.chain_id = k.chain_id
                           AND h.server_ip = k.node_ip
                           AND vigilyx_text_timestamptz(h.observed_at) <= $1::timestamptz
-                        ORDER BY h.hop_index, vigilyx_text_timestamptz(h.observed_at)
-                        LIMIT 1
                     ) input_evidence ON TRUE
                     WHERE k.node_ip = $3
                 ), classified_actions AS (
                     SELECT
                         node_actions.*,
-                        (cardinality($2) > 0 AND NOT gateway_passed) AS path_terminated,
+                        (
+                            cardinality($2) > 0
+                            AND NOT gateway_passed
+                            AND NOT pre_outbound_mirror
+                            AND NOT outbound_capture_incomplete
+                        ) AS path_terminated,
                         (
                             vendor_blocked_explicit
-                            OR (cardinality($2) > 0 AND NOT gateway_passed)
+                            OR (
+                                cardinality($2) > 0
+                                AND NOT gateway_passed
+                                AND NOT pre_outbound_mirror
+                                AND NOT outbound_capture_incomplete
+                            )
                         ) AS vendor_blocked
                     FROM node_actions
                 ), filtered AS (
                     SELECT *,
                         CASE
                             WHEN terminal_delivered THEN 'terminal_delivery'
+                            WHEN terminal_rcpt_rejected AND NOT hop_passed THEN 'terminal_rcpt_rejected'
                             WHEN gateway_passed THEN 'forwarded'
                             WHEN vendor_blocked_explicit THEN 'explicit_rejection'
                             WHEN path_terminated THEN 'path_termination'
@@ -900,6 +1004,7 @@ impl VigilDb {
             .bind(kind.as_str())
             .bind(limit as i64)
             .bind(offset as i64)
+            .bind(lookback_secs)
             .fetch_all(&self.pool)
             .await?
         } else {
@@ -930,6 +1035,11 @@ impl VigilDb {
                         END AS action_evidence
                     FROM email_delivery_chains c
                     WHERE vigilyx_text_timestamptz(c.first_seen_at) <= $1::timestamptz
+                      AND (
+                          $5::DOUBLE PRECISION IS NULL
+                          OR vigilyx_text_timestamptz(c.first_seen_at)
+                             >= $1::timestamptz - make_interval(secs => $5::DOUBLE PRECISION)
+                      )
                       AND (
                           $2 = 'first_hop'
                           OR ($2 = 'risky_first_hop'
@@ -963,6 +1073,11 @@ impl VigilDb {
                       AND h.hop_index > 0
                       AND h.verdict_origin = 'reused_first_hop'
                       AND vigilyx_text_timestamptz(h.observed_at) <= $1::timestamptz
+                      AND (
+                          $5::DOUBLE PRECISION IS NULL
+                          OR vigilyx_text_timestamptz(h.observed_at)
+                             >= $1::timestamptz - make_interval(secs => $5::DOUBLE PRECISION)
+                      )
                 ), filtered AS (
                     SELECT * FROM chain_candidates
                     UNION ALL
@@ -991,6 +1106,7 @@ impl VigilDb {
             .bind(kind.as_str())
             .bind(limit as i64)
             .bind(offset as i64)
+            .bind(lookback_secs)
             .fetch_all(&self.pool)
             .await?
         };
@@ -1019,13 +1135,14 @@ impl VigilDb {
         offset: u32,
         terminal_mail_servers: Vec<String>,
     ) -> Result<(Vec<DeliveryRiskDetailItem>, u64)> {
-        self.list_delivery_risk_details_with_terminal_override(
+        self.list_delivery_risk_details_with_terminal_override_and_window(
             kind,
             server_ip,
             snapshot_at,
             limit,
             offset,
             Some(terminal_mail_servers),
+            DeliveryStatsWindow::AllHistory,
         )
         .await
     }
@@ -1217,12 +1334,89 @@ impl VigilDb {
         let dangerous_forwarded =
             provisional_hop_index > 0 && is_risky_threat_level(first_threat_level.as_deref());
 
+        let (terminal_rcpt_rejected, outbound_capture_incomplete): (bool, bool) = sqlx::query_as(
+            r#"
+            WITH hop_session AS (
+                SELECT mail_from, rcpt_to
+                FROM sessions
+                WHERE id = $1
+            ), candidate_outbound AS (
+                SELECT
+                    out_s.content,
+                    out_s.content_is_complete,
+                    out_s.error_reason,
+                    out_s.total_bytes
+                FROM sessions out_s
+                CROSS JOIN hop_session in_s
+                WHERE in_s.mail_from IS NOT NULL
+                  AND out_s.client_ip = $2
+                  AND out_s.server_ip <> $2
+                  AND out_s.message_id IS NULL
+                  AND out_s.started_at >= $3
+                  AND out_s.started_at <= $4
+                  AND out_s.mail_from IS NOT NULL
+                  AND LOWER(out_s.mail_from) = LOWER(in_s.mail_from)
+                  AND (
+                      out_s.rcpt_to IS NULL
+                      OR out_s.rcpt_to = '[]'
+                      OR in_s.rcpt_to IS NULL
+                      OR in_s.rcpt_to = out_s.rcpt_to
+                  )
+            ), classified AS (
+                SELECT
+                    (
+                        jsonb_typeof(c.content->'smtp_dialog') = 'array'
+                        AND EXISTS (
+                            SELECT 1 FROM jsonb_array_elements(c.content->'smtp_dialog') d
+                            WHERE d->>'direction' = 'inbound'
+                              AND d->>'command' ~ '^(550|551|553)([[:space:]-]|$)'
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM jsonb_array_elements(c.content->'smtp_dialog') d
+                            WHERE d->>'direction' = 'inbound'
+                              AND d->>'command' ~ '^354([[:space:]-]|$)'
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM jsonb_array_elements(c.content->'smtp_dialog') d
+                            WHERE d->>'direction' = 'inbound'
+                              AND d->>'command' ~ '^55[0-4] 5\.7\.[0-9]+ SECURITY_POLICY_REJECTED$'
+                        )
+                    ) AS rcpt_rejected,
+                    (
+                        NOT COALESCE(c.content_is_complete, FALSE)
+                        OR c.error_reason IS NOT NULL
+                        OR COALESCE(c.total_bytes, 0) > 2048
+                        OR (
+                            jsonb_typeof(c.content->'smtp_dialog') = 'array'
+                            AND EXISTS (
+                                SELECT 1 FROM jsonb_array_elements(c.content->'smtp_dialog') d
+                                WHERE d->>'direction' = 'inbound'
+                                  AND d->>'command' ~ '^354([[:space:]-]|$)'
+                            )
+                        )
+                    ) AS capture_incomplete
+                FROM candidate_outbound c
+            )
+            SELECT
+                COALESCE(BOOL_OR(rcpt_rejected), FALSE),
+                COALESCE(BOOL_OR(NOT rcpt_rejected AND capture_incomplete), FALSE)
+            FROM classified
+            "#,
+        )
+        .bind(session_id.to_string())
+        .bind(server_ip)
+        .bind((observed_at - Duration::seconds(5)).to_rfc3339())
+        .bind((observed_at + Duration::seconds(180)).to_rfc3339())
+        .fetch_one(&mut *tx)
+        .await?;
+
         sqlx::query(
             "INSERT INTO email_delivery_hops \
              (session_id, chain_id, fingerprint, first_session_id, hop_index, client_ip, server_ip, \
               observed_at, first_hop_threat_level, verdict_origin, dangerous_forwarded, \
-              smtp_security_rejected, smtp_security_rejection_metadata_ready) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, $11, TRUE)",
+              smtp_security_rejected, smtp_security_rejection_metadata_ready, \
+              terminal_rcpt_rejected, outbound_capture_incomplete) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, $11, TRUE, $12, $13)",
         )
         .bind(session_id.to_string())
         .bind(&chain_id)
@@ -1235,6 +1429,8 @@ impl VigilDb {
         .bind(&first_threat_level)
         .bind(dangerous_forwarded)
         .bind(smtp_security_rejected)
+        .bind(terminal_rcpt_rejected)
+        .bind(outbound_capture_incomplete)
         .execute(&mut *tx)
         .await?;
 

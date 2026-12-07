@@ -105,6 +105,7 @@ export interface EmailContent {
   raw_size: number
   is_complete: boolean
   is_encrypted: boolean
+  truncated?: boolean
   smtp_dialog?: SmtpDialogEntry[]
 }
 
@@ -134,7 +135,8 @@ export interface EmailSession {
   threat_type?: ThreatType | null
   classification?: string | null
   source: 'sniffer' | 'mta_proxy' | 'import'
-  privacy?: { state: 'redacted' | 'revealed'; scopes?: PrivacyScope[] }
+  transport_tls?: boolean | null
+  privacy?: { state: 'redacted' | 'revealed'; scopes?: PrivacyScope[]; reason?: string }
 }
 
 // ============================================
@@ -437,6 +439,8 @@ export type DeliveryRiskDetailKind =
   | 'safe_passed'
   | 'unconfirmed'
 
+export type DeliveryRiskWindow = 'all_history' | '30d' | '7d' | '24h'
+
 export interface DeliveryRiskDetailItem {
   chain_id: string
   session_id: string
@@ -444,7 +448,15 @@ export interface DeliveryRiskDetailItem {
   server_ip: string
   observed_at: string
   threat_level: string | null
-  action_evidence: 'first_hop' | 'reused_hop' | 'explicit_rejection' | 'path_termination' | 'terminal_delivery' | 'forwarded' | 'unconfirmed'
+  action_evidence:
+    | 'first_hop'
+    | 'reused_hop'
+    | 'explicit_rejection'
+    | 'path_termination'
+    | 'terminal_delivery'
+    | 'terminal_rcpt_rejected'
+    | 'forwarded'
+    | 'unconfirmed'
   message_id: string | null
   mail_from: string | null
   rcpt_to: string[]
@@ -457,7 +469,7 @@ export interface DeliveryRiskDetailPage {
   limit: number
   offset: number
   snapshot_at: string
-  scope: 'all_history'
+  scope: DeliveryRiskWindow
   kind: DeliveryRiskDetailKind
   server_ip: string | null
 }
@@ -481,7 +493,33 @@ export interface SecurityStats {
   delivery_node_comparisons?: DeliveryNodeComparisonStats[]
   terminal_mail_servers?: string[]
   delivery_stats_as_of?: string
-  delivery_stats_scope?: 'all_history'
+  delivery_stats_scope?: DeliveryRiskWindow
+}
+
+export interface SemanticModelEvent {
+  session_id: string
+  subject?: string | null
+  mail_from?: string | null
+  analyzed_at: string
+  status: string
+  mode?: string | null
+  model_version?: string | null
+  score?: number | null
+  threshold?: number | null
+  flagged?: boolean | null
+  inference_ms?: number | null
+  round_trip_ms?: number | null
+  input_truncated?: boolean
+  reason?: string | null
+  summary?: string | null
+}
+
+export interface SemanticModelOverview {
+  enabled: boolean
+  model_version?: string | null
+  mode?: string | null
+  threshold?: number | null
+  events: SemanticModelEvent[]
 }
 
 // Engine status

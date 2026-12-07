@@ -13,7 +13,7 @@ use vigilyx_core::{
 };
 use vigilyx_db::{
     DeliveryRiskDetailKind, VigilDb,
-    security::quarantine::QuarantineStoreRequest,
+    security::quarantine::{QuarantineReleaseRescanResult, QuarantineStoreRequest},
     security::{IocIndicatorObservation, IocMessageObservation},
 };
 
@@ -62,6 +62,31 @@ async fn store_message(db: &VigilDb, suffix: &str) -> Result<String> {
         client_ip: Some("203.0.113.7"),
     };
     db.quarantine_store(&request).await
+}
+
+#[tokio::test]
+async fn real_audit_lists_decode_populated_serial_ids() -> Result<()> {
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    let operator = format!("audit-list-{}", Uuid::new_v4());
+    db.write_audit_log(&operator, "review", None, None, None, None)
+        .await?;
+    db.record_login(&operator, false, None, Some("test fixture"))
+        .await?;
+    let (audit, audit_total) = db.list_audit_logs(200, 0).await?;
+    let (history, login_total) = db.list_login_history(200, 0).await?;
+    assert!(audit_total > 0 && login_total > 0);
+    assert!(
+        audit
+            .iter()
+            .any(|row| row.operator == operator && row.id > 0)
+    );
+    assert!(
+        history
+            .iter()
+            .any(|row| row.username == operator && !row.success && row.id > 0)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -117,6 +142,366 @@ async fn retention_skips_busy_sessions_and_rolls_back_counter_lock_waits() -> Re
         .fetch_one(db.pool())
         .await?;
     assert!(recent, "retention must preserve recent sessions");
+    Ok(())
+}
+
+#[tokio::test]
+async fn module_results_preserve_all_columns_across_batch_boundaries_and_rescans() -> Result<()> {
+    use vigilyx_core::security::{Bpa, Evidence, ModuleResult, Pillar};
+
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    db.init_security_tables().await?;
+    let sid = Uuid::new_v4();
+    let at = Utc::now();
+    let mut verdict = make_verdict(sid, Uuid::new_v4(), at);
+    let modules: Vec<_> = (0..502)
+        .map(|i| {
+            let mut m = ModuleResult::safe_analyzed(
+                &format!("m{i:03}"),
+                "Office check",
+                Pillar::Content,
+                "Metadata checked",
+                i,
+            );
+            m.analyzed_at = at;
+            m.threat_level = if i % 2 == 0 {
+                ThreatLevel::Low
+            } else {
+                ThreatLevel::Safe
+            };
+            m.categories = vec!["测试".to_owned(), format!("document {i}")];
+            m.details = serde_json::json!({"part": i, "quoted": "sheet \"A\""});
+            m.evidence = vec![Evidence {
+                description: format!("row {i}"),
+                location: None,
+                snippet: Some("résumé".to_owned()),
+            }];
+            m.bpa = (i % 2 == 0).then(|| Bpa::new(0.25, 0.25, 0.5));
+            m.engine_id = (i % 3 == 0).then(|| format!("reader-{i}"));
+            m
+        })
+        .collect();
+    let refs: Vec<_> = modules.iter().collect();
+    db.insert_verdict_with_module_results(&verdict, &refs)
+        .await?;
+    let fetch = || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT to_jsonb(m) - 'id' FROM security_module_results m WHERE session_id=$1 ORDER BY module_id"
+    ).bind(sid.to_string()).fetch_all(db.pool())
+    };
+    let original = fetch().await?;
+    assert_eq!(original.len(), modules.len());
+    for (row, m) in original.iter().zip(&modules) {
+        let expected = serde_json::json!({
+            "session_id": sid.to_string(), "verdict_id": verdict.id.to_string(),
+            "module_id": m.module_id, "module_name": m.module_name, "pillar": m.pillar.to_string(),
+            "threat_level": m.threat_level.to_string(), "confidence": m.confidence,
+            "categories": serde_json::to_string(&m.categories)?, "summary": m.summary,
+            "evidence": serde_json::to_string(&m.evidence)?, "details": serde_json::to_string(&m.details)?,
+            "duration_ms": m.duration_ms, "analyzed_at": m.analyzed_at.to_rfc3339(),
+            "bpa_b": m.bpa.as_ref().map(|b| b.b), "bpa_d": m.bpa.as_ref().map(|b| b.d),
+            "bpa_u": m.bpa.as_ref().map(|b| b.u), "engine_id": m.engine_id,
+        });
+        assert_eq!(*row, expected);
+    }
+
+    // An error in the last chunk must roll back the new verdict and first 500 updates.
+    let original_verdict_id = verdict.id;
+    verdict.id = Uuid::new_v4();
+    let mut duplicate = refs.clone();
+    duplicate[501] = duplicate[500];
+    assert!(
+        db.insert_verdict_with_module_results(&verdict, &duplicate)
+            .await
+            .is_err()
+    );
+    assert_eq!(fetch().await?, original);
+    assert_eq!(
+        db.get_verdict_by_session(sid).await?.unwrap().id,
+        original_verdict_id
+    );
+    let mut kept = modules[500].clone();
+    kept.bpa = None;
+    kept.engine_id = Some("updated".into());
+    kept.summary = "Rescanned".into();
+    db.insert_verdict_with_module_results(&verdict, &[&kept])
+        .await?;
+    let mut expected = original[500].clone();
+    expected["bpa_b"] = serde_json::Value::Null;
+    expected["bpa_d"] = serde_json::Value::Null;
+    expected["bpa_u"] = serde_json::Value::Null;
+    expected["engine_id"] = serde_json::json!("updated");
+    expected["summary"] = serde_json::json!("Rescanned");
+    expected["verdict_id"] = serde_json::json!(verdict.id.to_string());
+    assert_eq!(fetch().await?, vec![expected]);
+
+    db.insert_verdict_with_module_results(&verdict, &[]).await?;
+    assert!(fetch().await?.is_empty());
+
+    // Concurrent rescans must expose one complete result set tied to its own verdict.
+    let alternate = make_verdict(sid, Uuid::new_v4(), at);
+    let (first, second) = tokio::join!(
+        db.insert_verdict_with_module_results(&verdict, &refs[..1]),
+        db.insert_verdict_with_module_results(&alternate, &refs[1..4]),
+    );
+    first?;
+    second?;
+    let current = db.get_verdict_by_session(sid).await?.unwrap();
+    let winner = if current.id == verdict.id {
+        &refs[..1]
+    } else {
+        assert_eq!(current.id, alternate.id);
+        &refs[1..4]
+    };
+    let rows = fetch().await?;
+    assert_eq!(rows.len(), winner.len());
+    for (row, module) in rows.iter().zip(winner) {
+        assert_eq!(row["module_id"], module.module_id);
+        assert_eq!(row["verdict_id"], current.id.to_string());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_repeated_session_snapshots_keeps_terminal_mail_and_counts_updates() -> Result<()> {
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    let mut opened = EmailSession::new(
+        Protocol::Smtp,
+        "192.0.2.10".into(),
+        40000,
+        "198.51.100.20".into(),
+        25,
+    );
+    opened.packet_count = 1;
+    let mut completed = opened.clone();
+    completed.status = SessionStatus::Completed;
+    completed.ended_at = Some(Utc::now());
+    completed.packet_count = 8;
+    completed.email_count = 1;
+    completed.subject = Some("completed attachment".into());
+    completed.rcpt_to = vec!["blind@example.test".into()];
+    completed.content.attachments.push(EmailAttachment {
+        filename: "note.txt".into(),
+        content_type: "text/plain".into(),
+        size: 2,
+        hash: "fixture".into(),
+        content_base64: Some("b2s=".into()),
+    });
+    let mut other = completed.clone();
+    other.id = Uuid::new_v4();
+    let batch = [opened.clone(), completed.clone(), other];
+    let (count, flags, merged) = db.insert_sessions_batch(&batch).await?;
+    assert_eq!(count, 3);
+    assert_eq!(flags, [true, false, true]);
+    assert_eq!(merged.len(), 2);
+    let (_, retried, _) = db.insert_sessions_batch(&batch).await?;
+    assert_eq!(retried, [false, false, false]);
+    // A separate asynchronous publish or replay may arrive after the final batch.
+    db.insert_session(&opened).await?;
+    let stored = db.get_session(completed.id).await?.unwrap();
+    assert_eq!(stored.status, SessionStatus::Completed);
+    assert_eq!(stored.packet_count, 8);
+    assert_eq!(stored.ended_at, completed.ended_at);
+    assert_eq!(stored.rcpt_to, completed.rcpt_to);
+    assert_eq!(stored.content.attachments.len(), 1);
+    assert_eq!(
+        stored.content.attachments[0].content_base64.as_deref(),
+        Some("b2s=")
+    );
+    // Rows from before the metadata projection can still contain attachments.
+    sqlx::query(
+        "UPDATE sessions SET content_attachment_count=0, list_has_content=false WHERE id=$1",
+    )
+    .bind(stored.id.to_string())
+    .execute(db.pool())
+    .await?;
+    let mut delayed = opened.clone();
+    delayed.content.body_text = Some("early fragment".into());
+    db.insert_session(&delayed).await?;
+    assert_eq!(
+        db.get_session(stored.id)
+            .await?
+            .unwrap()
+            .content
+            .attachments
+            .len(),
+        1
+    );
+
+    // An empty final snapshot may acquire a delayed body without reopening.
+    let mut empty = completed.clone();
+    empty.id = Uuid::new_v4();
+    empty.content = Default::default();
+    delayed.id = empty.id;
+    let (_, _, updated) = db.insert_sessions_batch(&[empty, delayed]).await?;
+    assert_eq!(updated[0].status, SessionStatus::Completed);
+    assert_eq!(updated[0].packet_count, completed.packet_count);
+    assert_eq!(
+        updated[0].content.body_text.as_deref(),
+        Some("early fragment")
+    );
+    // Rescans temporarily use Import to bypass deduplication. Preserve the
+    // acquisition source on existing rows, including inline SMTP/TLS rows.
+    for source in [
+        vigilyx_core::SessionSource::Sniffer,
+        vigilyx_core::SessionSource::MtaProxy,
+    ] {
+        let mut original = completed.clone();
+        original.id = Uuid::new_v4();
+        original.source = source;
+        db.insert_session(&original).await?;
+        if source == vigilyx_core::SessionSource::MtaProxy {
+            // Also exercise the legacy source spelling read by existing clients.
+            sqlx::query("UPDATE sessions SET source='mta' WHERE id=$1")
+                .bind(original.id.to_string())
+                .execute(db.pool())
+                .await?;
+        }
+        original.source = vigilyx_core::SessionSource::Import;
+        db.insert_session(&original).await?;
+        assert_eq!(db.get_session(original.id).await?.unwrap().source, source);
+        original.id = Uuid::new_v4();
+        db.insert_session(&original).await?;
+        assert_eq!(
+            db.get_session(original.id).await?.unwrap().source,
+            original.source
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn smtp_inspection_preserves_document_text_and_rolls_back_all_rows() -> Result<()> {
+    use vigilyx_core::security::{ModuleResult, Pillar};
+
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    db.init_security_tables().await?;
+    let mut session = EmailSession::new(
+        Protocol::Smtp,
+        "192.0.2.10".into(),
+        50000,
+        "198.51.100.33".into(),
+        25,
+    );
+    session.status = SessionStatus::Completed;
+    let literal = r#"A JSON document shows "\u0000", "\\u0000" and a trailing \u0000"#;
+    session.content.body_text = Some(format!("{literal}\0"));
+    session.subject = Some("Office documentation".into());
+    let result = ModuleResult::safe_analyzed("text", "Text check", Pillar::Content, "Checked", 1);
+    let verdict = make_verdict(session.id, Uuid::new_v4(), Utc::now());
+    // Simulate an inconsistent detector batch rejected by PostgreSQL.
+    assert!(
+        db.store_smtp_inspection(&session, &verdict, &[&result, &result])
+            .await
+            .is_err()
+    );
+    let session_id = session.id.to_string();
+    let absent: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sessions WHERE id=$1),
+                (SELECT count(*) FROM security_verdicts WHERE session_id=$1)",
+    )
+    .bind(&session_id)
+    .fetch_one(db.pool())
+    .await?;
+    assert_eq!(absent, (0, 0));
+
+    db.store_smtp_inspection(&session, &verdict, &[&result])
+        .await?;
+    let confirmed: (String, String, i64) = sqlx::query_as(
+        "SELECT s.content->>'body_text', v.id,
+               (SELECT count(*) FROM security_module_results m WHERE m.verdict_id=v.id)
+         FROM sessions s JOIN security_verdicts v ON v.session_id=s.id WHERE s.id=$1",
+    )
+    .bind(&session_id)
+    .fetch_one(db.pool())
+    .await?;
+    assert_eq!(confirmed, (literal.to_string(), verdict.id.to_string(), 1));
+
+    for batch in [false, true] {
+        session.id = Uuid::new_v4();
+        if batch {
+            db.insert_sessions_batch(std::slice::from_ref(&session))
+                .await?;
+        } else {
+            db.insert_session(&session).await?;
+        }
+        let stored: String =
+            sqlx::query_scalar("SELECT content->>'body_text' FROM sessions WHERE id=$1")
+                .bind(session.id.to_string())
+                .fetch_one(db.pool())
+                .await?;
+        assert_eq!(stored, literal);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_quarantine_keeps_session_and_verdict_until_custody_is_settled() -> Result<()> {
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    db.init_security_tables().await?;
+    db.init_data_security_tables().await?;
+    let old = Utc::now() - Duration::days(120);
+    let mut session = EmailSession::new(
+        Protocol::Smtp,
+        "192.0.2.77".into(),
+        40000,
+        "198.51.100.77".into(),
+        25,
+    );
+    session.started_at = old;
+    session.status = SessionStatus::Completed;
+    db.insert_session(&session).await?;
+    let verdict_id = Uuid::new_v4();
+    db.insert_verdict(&make_verdict(session.id, verdict_id, old))
+        .await?;
+    sqlx::query(
+        "INSERT INTO security_module_results
+        (verdict_id, session_id, module_id, module_name, pillar, threat_level, confidence,
+         categories, summary, evidence, duration_ms, analyzed_at)
+        VALUES ($1,$2,'av_eml_scan','Antivirus','content','safe',1,'[]','Checked','[]',1,$3)",
+    )
+    .bind(verdict_id.to_string())
+    .bind(session.id.to_string())
+    .bind(old.to_rfc3339())
+    .execute(db.pool())
+    .await?;
+    let id = db
+        .quarantine_store_uncertain_delivery(&QuarantineStoreRequest {
+            session_id: &session.id,
+            verdict_id: Some(&verdict_id),
+            mail_from: Some("sender@example.test"),
+            rcpt_to: &["office@example.test".to_owned()],
+            subject: Some("November office bulletin"),
+            raw_eml: b"Subject: November office bulletin\r\n\r\nNotes\r\n",
+            threat_level: "safe",
+            direction: "inbound",
+            reason: None,
+            client_ip: None,
+        })
+        .await?;
+    for (settled, expected) in [(false, (1, 1, 1)), (true, (0, 0, 0))] {
+        if settled {
+            assert!(
+                db.quarantine_reconcile_release(&id, &id, true, "operator", "Receipt log 42")
+                    .await?
+            );
+        }
+        db.cleanup_old_data(90).await?;
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM sessions WHERE id=$1),
+                    (SELECT count(*) FROM security_verdicts WHERE id=$2),
+                    (SELECT count(*) FROM security_module_results WHERE verdict_id=$2)",
+        )
+        .bind(session.id.to_string())
+        .bind(verdict_id.to_string())
+        .fetch_one(db.pool())
+        .await?;
+        assert_eq!(counts, expected);
+    }
     Ok(())
 }
 
@@ -329,12 +714,14 @@ async fn session_count_matches_filtered_rows_and_legacy_content() -> Result<()> 
             source.clone(),
             40_000,
             "198.51.100.20".into(),
-            if i == 3 { 465 } else { 25 },
+            if i == 0 || i == 3 { 465 } else { 25 },
         );
         session.status = SessionStatus::Completed;
         session.subject = Some(format!("bound ' query {i}"));
         session.started_at = Utc::now() - Duration::seconds(i);
         if i == 0 {
+            session.source = vigilyx_core::SessionSource::MtaProxy;
+            session.transport_tls = Some(true);
             session.content.body_text = Some("synthetic body".into());
         }
         if i == 1 {
@@ -354,6 +741,16 @@ async fn session_count_matches_filtered_rows_and_legacy_content() -> Result<()> 
         });
         ids.push(session.id);
         db.insert_session(&session).await?;
+        if i == 0 {
+            // Older summaries can be merged without forgetting the observed TLS.
+            session.transport_tls = None;
+            let (_, _, merged) = db.insert_sessions_batch(&[session]).await?;
+            assert_eq!(merged[0].transport_tls, Some(true));
+            assert_eq!(
+                db.get_session(ids[0]).await?.unwrap().transport_tls,
+                Some(true)
+            );
+        }
     }
     // Old rows have no list metadata. Both count and rows must still use the
     // exact JSON predicate (including headers-only content).
@@ -402,6 +799,14 @@ async fn session_count_matches_filtered_rows_and_legacy_content() -> Result<()> 
         assert_eq!(snapshot.total, expected);
         assert_eq!(rows.len() as u64, snapshot.total);
         assert_eq!(skipped_total, 0);
+        if auth.is_none() && search.is_none() {
+            assert_eq!(
+                rows.iter()
+                    .any(|r| r.id == ids[0] && r.transport_tls == Some(true)),
+                content != "ENCRYPTED"
+            );
+            assert_eq!(rows.iter().any(|r| r.id == ids[3]), content == "ENCRYPTED");
+        }
     }
     let (page, _) = db
         .list_sessions(
@@ -2356,9 +2761,12 @@ async fn real_quarantine_claim_is_single_owner_and_finalize_failure_stays_locked
             &concurrent_id,
             &unrelated_request_id,
             &winning_session_id,
-            &Uuid::new_v4().to_string(),
-            "safe",
-            &"f".repeat(64),
+            &QuarantineReleaseRescanResult {
+                verdict_id: Uuid::new_v4().to_string(),
+                threat_level: "safe".into(),
+                content_sha256: "f".repeat(64),
+                inspection_complete: true,
+            },
         )
         .await?,
         "an unrelated rescan request must not satisfy the release claim"
@@ -2368,9 +2776,12 @@ async fn real_quarantine_claim_is_single_owner_and_finalize_failure_stays_locked
             &concurrent_id,
             &winning_request_id,
             &winning_session_id,
-            &verdict_id,
-            "safe",
-            &"a".repeat(64),
+            &QuarantineReleaseRescanResult {
+                verdict_id: verdict_id.clone(),
+                threat_level: "safe".into(),
+                content_sha256: "a".repeat(64),
+                inspection_complete: true,
+            },
         )
         .await?
     );
@@ -2380,6 +2791,7 @@ async fn real_quarantine_claim_is_single_owner_and_finalize_failure_stays_locked
         .context("correlated release result")?;
     assert_eq!(correlated.verdict_id, verdict_id);
     assert_eq!(correlated.content_sha256, "a".repeat(64));
+    assert!(correlated.inspection_complete);
     assert!(
         db.quarantine_release_rescan_result(&concurrent_id, &unrelated_request_id)
             .await?
@@ -2388,6 +2800,30 @@ async fn real_quarantine_claim_is_single_owner_and_finalize_failure_stays_locked
     assert!(
         !db.quarantine_finalize_release(&concurrent_id, &unrelated_request_id, "racing-admin",)
             .await?
+    );
+    assert!(
+        !db.quarantine_finalize_release(&concurrent_id, &winning_request_id, "integration-admin")
+            .await?
+    );
+    assert!(
+        !db.quarantine_begin_release_delivery(&concurrent_id, &winning_request_id, &"c".repeat(64))
+            .await?
+    );
+    assert!(
+        db.quarantine_begin_release_delivery(
+            &concurrent_id,
+            &winning_request_id,
+            &correlated.content_sha256
+        )
+        .await?
+    );
+    assert!(
+        !db.quarantine_begin_release_delivery(
+            &concurrent_id,
+            &winning_request_id,
+            &correlated.content_sha256
+        )
+        .await?
     );
     assert!(
         db.quarantine_finalize_release(&concurrent_id, &winning_request_id, "integration-admin",)
@@ -2415,9 +2851,20 @@ async fn real_quarantine_claim_is_single_owner_and_finalize_failure_stays_locked
             &finalize_failure_id,
             &finalize_request_id,
             &finalize_entry.session_id,
-            &Uuid::new_v4().to_string(),
-            "safe",
-            &"b".repeat(64),
+            &QuarantineReleaseRescanResult {
+                verdict_id: Uuid::new_v4().to_string(),
+                threat_level: "safe".into(),
+                content_sha256: "b".repeat(64),
+                inspection_complete: true,
+            },
+        )
+        .await?
+    );
+    assert!(
+        db.quarantine_begin_release_delivery(
+            &finalize_failure_id,
+            &finalize_request_id,
+            &"b".repeat(64)
         )
         .await?
     );
@@ -2441,6 +2888,441 @@ async fn real_quarantine_claim_is_single_owner_and_finalize_failure_stays_locked
         Some("releasing"),
         "a failed finalize must remain locked to prevent duplicate downstream delivery"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_quarantine_recovers_an_expired_scan_claim_without_resending_uncertain_delivery()
+-> Result<()> {
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    db.init_security_tables().await?;
+
+    let scan_id = store_message(&db, "expired-scan").await?;
+    let scan_request_id = Uuid::new_v4().to_string();
+    let (_, scan_entry) = db
+        .quarantine_claim_release(&scan_id, &scan_request_id)
+        .await?
+        .context("scan claim")?;
+    let incomplete = QuarantineReleaseRescanResult {
+        verdict_id: Uuid::new_v4().to_string(),
+        threat_level: "safe".into(),
+        content_sha256: "1".repeat(64),
+        inspection_complete: false,
+    };
+    assert!(
+        db.quarantine_complete_release_rescan(
+            &scan_id,
+            &scan_request_id,
+            &scan_entry.session_id,
+            &incomplete
+        )
+        .await?
+    );
+    assert!(
+        !db.quarantine_begin_release_delivery(
+            &scan_id,
+            &scan_request_id,
+            &incomplete.content_sha256
+        )
+        .await?
+    );
+    assert!(
+        !db.quarantine_complete_release_rescan(
+            &scan_id,
+            &scan_request_id,
+            &scan_entry.session_id,
+            &QuarantineReleaseRescanResult {
+                inspection_complete: true,
+                ..incomplete
+            },
+        )
+        .await?,
+        "a later result cannot overwrite the verdict bound to the claim"
+    );
+
+    let sending_id = store_message(&db, "expired-after-send").await?;
+    let sending_request_id = Uuid::new_v4().to_string();
+    let (_, sending_entry) = db
+        .quarantine_claim_release(&sending_id, &sending_request_id)
+        .await?
+        .context("send claim")?;
+    let complete = QuarantineReleaseRescanResult {
+        verdict_id: Uuid::new_v4().to_string(),
+        threat_level: "safe".into(),
+        content_sha256: "2".repeat(64),
+        inspection_complete: true,
+    };
+    assert!(
+        db.quarantine_complete_release_rescan(
+            &sending_id,
+            &sending_request_id,
+            &sending_entry.session_id,
+            &complete
+        )
+        .await?
+    );
+    assert!(
+        db.quarantine_begin_release_delivery(
+            &sending_id,
+            &sending_request_id,
+            &complete.content_sha256
+        )
+        .await?
+    );
+    sqlx::query(
+        "UPDATE quarantine SET release_claimed_at = NOW() - INTERVAL '6 minutes' WHERE id = $1",
+    )
+    .bind(&scan_id)
+    .execute(db.pool())
+    .await?;
+    sqlx::query("UPDATE quarantine SET release_delivery_started_at = NOW() - INTERVAL '6 minutes' WHERE id = $1")
+        .bind(&sending_id).execute(db.pool()).await?;
+    db.quarantine_cleanup_expired().await?;
+
+    assert_eq!(
+        db.quarantine_status(&scan_id).await?.as_deref(),
+        Some("quarantined")
+    );
+    assert_eq!(
+        db.quarantine_status(&sending_id).await?.as_deref(),
+        Some("release_uncertain")
+    );
+    assert!(
+        db.quarantine_claim_release(&sending_id, &Uuid::new_v4().to_string())
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.quarantine_claim_release(&scan_id, &Uuid::new_v4().to_string())
+            .await?
+            .is_some()
+    );
+
+    for cleanup in [false, true] {
+        let id = store_message(&db, "retention-ended-before-send").await?;
+        let request = Uuid::new_v4().to_string();
+        db.quarantine_claim_release(&id, &request)
+            .await?
+            .context("claim before retention expiry")?;
+        sqlx::query(
+            "UPDATE quarantine SET created_at=(NOW()-INTERVAL '31 days')::text WHERE id=$1",
+        )
+        .bind(&id)
+        .execute(db.pool())
+        .await?;
+        if cleanup {
+            db.quarantine_cleanup_expired().await?;
+        } else {
+            assert!(
+                !db.quarantine_begin_release_delivery(&id, &request, &"2".repeat(64))
+                    .await?
+            );
+        }
+        assert!(db.quarantine_status(&id).await?.is_none());
+        let audited_attempt: String = sqlx::query_scalar(
+            "SELECT detail::jsonb->>'attempt' FROM audit_logs WHERE resource_id=$1
+             AND operation='recover_quarantine_before_delivery'",
+        )
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await?;
+        assert_eq!(audited_attempt, request);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_quarantine_confirmed_non_delivery_keeps_original_until_delivered() -> Result<()> {
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    db.init_security_tables().await?;
+    let id = store_message(&db, "original-acknowledgement-missing").await?;
+    let missing = "Downstream delivery acknowledgement missing. Confirm delivery before releasing this original.";
+    sqlx::query("UPDATE quarantine SET status='release_uncertain', reason=$2 WHERE id=$1")
+        .bind(&id)
+        .bind(missing)
+        .execute(db.pool())
+        .await?;
+    db.init_security_tables().await?;
+    assert!(
+        db.quarantine_reconcile_release(&id, &id, false, "test-admin", "receiver records")
+            .await?
+    );
+    sqlx::query("UPDATE quarantine SET retention_renewed_at=NOW()-INTERVAL '45 days' WHERE id=$1")
+        .bind(&id)
+        .execute(db.pool())
+        .await?;
+    db.quarantine_cleanup_expired().await?;
+    let (_, held) = db
+        .quarantine_get_raw_eml(&id)
+        .await?
+        .context("retained custody")?;
+    assert_eq!(held.status, "quarantined");
+    assert!(held.delivery_custody);
+    assert!(held.recipient_hold_reason.is_none());
+    assert!(
+        held.reason
+            .as_deref()
+            .unwrap()
+            .contains("confirmed non-delivery")
+    );
+    assert!(db.quarantine_delete(&id).await.is_err());
+    assert!(
+        !db.quarantine_list(Some("recipient_hold"), 200, 0)
+            .await?
+            .iter()
+            .any(|row| row.id == id)
+    );
+    let attempt = Uuid::new_v4().to_string();
+    db.quarantine_claim_release(&id, &attempt)
+        .await?
+        .context("retry after normal TTL")?;
+    let complete = QuarantineReleaseRescanResult {
+        verdict_id: Uuid::new_v4().to_string(),
+        threat_level: "safe".into(),
+        content_sha256: "4".repeat(64),
+        inspection_complete: true,
+    };
+    assert!(
+        db.quarantine_complete_release_rescan(&id, &attempt, &held.session_id, &complete)
+            .await?
+    );
+    assert!(
+        db.quarantine_begin_release_delivery(&id, &attempt, &complete.content_sha256)
+            .await?
+    );
+    assert!(
+        db.quarantine_finalize_release(&id, &attempt, "test-admin")
+            .await?
+    );
+    assert!(db.quarantine_delete(&id).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_quarantine_recipient_custody_survives_expiry_and_updates_exact_attempt() -> Result<()>
+{
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    db.init_security_tables().await?;
+    let id = store_message(&db, "recipient-custody").await?;
+    let first = "Downstream RCPT responses in envelope order: [250, 550]. No DATA was sent. Correct downstream recipient routing before release.";
+    let latest = "Downstream RCPT responses in envelope order: [550, 250]. No DATA was sent. Correct downstream recipient routing before release.";
+    // An early 0.9.5 installation used only this generated reason.
+    sqlx::query(
+        "UPDATE quarantine SET rcpt_to='[\"old@example.test\",\"new@example.test\"]',
+        reason=$2, created_at=(NOW()-INTERVAL '40 days')::text WHERE id=$1",
+    )
+    .bind(&id)
+    .bind(first)
+    .execute(db.pool())
+    .await?;
+    db.init_security_tables().await?;
+    db.quarantine_cleanup_expired().await?;
+    let (original, item) = db
+        .quarantine_get_raw_eml(&id)
+        .await?
+        .context("upgraded custody")?;
+    assert_eq!(item.recipient_hold_reason.as_deref(), Some(first));
+    assert!(db.quarantine_delete(&id).await.is_err());
+    let attempt = Uuid::new_v4().to_string();
+    db.quarantine_claim_release(&id, &attempt)
+        .await?
+        .context("claim beyond normal TTL")?;
+    let complete = QuarantineReleaseRescanResult {
+        verdict_id: Uuid::new_v4().to_string(),
+        threat_level: "safe".into(),
+        content_sha256: "4".repeat(64),
+        inspection_complete: true,
+    };
+    assert!(
+        db.quarantine_complete_release_rescan(&id, &attempt, &item.session_id, &complete)
+            .await?
+    );
+    assert!(
+        db.quarantine_begin_release_delivery(&id, &attempt, &complete.content_sha256)
+            .await?
+    );
+    assert!(
+        !db.quarantine_hold_release_recipients(&id, "stale", latest)
+            .await?
+    );
+    assert!(
+        db.quarantine_hold_release_recipients(&id, &attempt, latest)
+            .await?
+    );
+    let (_, updated) = db
+        .quarantine_get_raw_eml(&id)
+        .await?
+        .context("updated custody")?;
+    assert_eq!(updated.recipient_hold_reason.as_deref(), Some(latest));
+    assert_eq!(updated.reason.as_deref(), Some(latest));
+    assert_eq!(updated.rcpt_to, ["old@example.test", "new@example.test"]);
+    assert!(
+        db.quarantine_list(Some("recipient_hold"), 200, 0)
+            .await?
+            .iter()
+            .any(|row| row.id == id)
+    );
+
+    let retry = Uuid::new_v4().to_string();
+    db.quarantine_claim_release(&id, &retry)
+        .await?
+        .context("retry")?;
+    sqlx::query("UPDATE quarantine SET release_claimed_at=NOW()-INTERVAL '6 minutes' WHERE id=$1")
+        .bind(&id)
+        .execute(db.pool())
+        .await?;
+    db.quarantine_cleanup_expired().await?;
+    assert_eq!(
+        db.quarantine_status(&id).await?.as_deref(),
+        Some("quarantined")
+    );
+    let last = Uuid::new_v4().to_string();
+    db.quarantine_claim_release(&id, &last)
+        .await?
+        .context("recovered expired scan")?;
+    assert!(
+        db.quarantine_complete_release_rescan(&id, &last, &item.session_id, &complete)
+            .await?
+    );
+    assert!(
+        db.quarantine_begin_release_delivery(&id, &last, &complete.content_sha256)
+            .await?
+    );
+    assert!(
+        db.quarantine_mark_release_uncertain(&id, &last, "test-admin", "missing ACK")
+            .await?
+    );
+    assert!(
+        db.quarantine_reconcile_release(&id, &last, false, "test-admin", "downstream journal")
+            .await?
+    );
+    let (retained, requeued) = db
+        .quarantine_get_raw_eml(&id)
+        .await?
+        .context("requeued custody")?;
+    assert_eq!(retained, original);
+    assert_eq!(requeued.recipient_hold_reason.as_deref(), Some(latest));
+    assert!(db.quarantine_delete(&id).await.is_err());
+
+    let finish = Uuid::new_v4().to_string();
+    db.quarantine_claim_release(&id, &finish)
+        .await?
+        .context("final release")?;
+    assert!(
+        db.quarantine_complete_release_rescan(&id, &finish, &item.session_id, &complete)
+            .await?
+    );
+    assert!(
+        db.quarantine_begin_release_delivery(&id, &finish, &complete.content_sha256)
+            .await?
+    );
+    assert!(
+        db.quarantine_finalize_release(&id, &finish, "test-admin")
+            .await?
+    );
+    assert!(db.quarantine_delete(&id).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_quarantine_reconciliation_fences_stale_attempts_and_preserves_original() -> Result<()>
+{
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    db.init_security_tables().await?;
+    let id = store_message(&db, "uncertain-reconciliation").await?;
+    let (original, _) = db.quarantine_get_raw_eml(&id).await?.context("fixture")?;
+    // Legacy releases can lack phase and correlation data. Expiry must hold
+    // the original until an operator confirms the downstream outcome.
+    sqlx::query("UPDATE quarantine SET status='releasing', created_at=(NOW()-INTERVAL '31 days')::text WHERE id=$1")
+        .bind(&id).execute(db.pool()).await?;
+    db.quarantine_cleanup_expired().await?;
+    let (_, held) = db
+        .quarantine_get_raw_eml(&id)
+        .await?
+        .context("held original")?;
+    assert_eq!(held.status, "release_uncertain");
+    assert_eq!(held.reconciliation_attempt.as_deref(), Some(id.as_str()));
+    assert!(db.quarantine_delete(&id).await.is_err());
+    assert!(
+        !db.quarantine_reconcile_release(&id, "stale", true, "admin", "journal 2")
+            .await?
+    );
+    assert!(
+        db.quarantine_reconcile_release(&id, &id, false, "admin", "journal 3")
+            .await?
+    );
+    assert!(
+        !db.quarantine_reconcile_release(&id, &id, true, "admin", "journal 2")
+            .await?
+    );
+    db.quarantine_cleanup_expired().await?;
+    let (raw, returned) = db
+        .quarantine_get_raw_eml(&id)
+        .await?
+        .context("requeued original")?;
+    assert_eq!(raw, original);
+    assert_eq!(returned.created_at, held.created_at);
+    assert!(returned.reconciliation_attempt.is_none());
+    let request = Uuid::new_v4().to_string();
+    let (_, item) = db
+        .quarantine_claim_release(&id, &request)
+        .await?
+        .context("renewed retention allows rescan")?;
+    let complete = QuarantineReleaseRescanResult {
+        verdict_id: Uuid::new_v4().to_string(),
+        threat_level: "safe".into(),
+        content_sha256: "4".repeat(64),
+        inspection_complete: true,
+    };
+    assert!(
+        !db.quarantine_begin_release_delivery(&id, &request, &complete.content_sha256)
+            .await?
+    );
+    assert!(
+        db.quarantine_complete_release_rescan(&id, &request, &item.session_id, &complete)
+            .await?
+    );
+    assert!(
+        db.quarantine_begin_release_delivery(&id, &request, &complete.content_sha256)
+            .await?
+    );
+    assert!(
+        db.quarantine_mark_release_uncertain(
+            &id,
+            &request,
+            "admin",
+            "lost downstream acknowledgement"
+        )
+        .await?
+    );
+    assert!(
+        !db.quarantine_reconcile_release(&id, &id, true, "admin", "stale journal")
+            .await?
+    );
+    let (first, second) = tokio::join!(
+        db.quarantine_reconcile_release(&id, &request, true, "admin", "journal 4"),
+        db.quarantine_reconcile_release(&id, &request, true, "admin", "journal 4"),
+    );
+    assert_ne!(first?, second?);
+    assert_eq!(
+        db.quarantine_status(&id).await?.as_deref(),
+        Some("released")
+    );
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE resource_id=$1 AND operator='admin'
+         AND operation='reconcile_quarantine_delivered' AND detail::jsonb->>'attempt'=$2
+         AND detail::jsonb->>'evidence'='journal 4' AND detail::jsonb->>'sha256'=$3",
+    )
+    .bind(&id)
+    .bind(&request)
+    .bind(&complete.content_sha256)
+    .fetch_one(db.pool())
+    .await?;
+    assert_eq!(audit, 1);
     Ok(())
 }
 
@@ -2818,5 +3700,344 @@ async fn real_delivery_reuse_handles_missing_chain_verdict_without_losing_source
         assert_eq!(origin, "reused_first_hop");
         assert_eq!(reused_source, Some(source_id.to_string()));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delivery_reconciliation_rcpt_550_capture_gap_pre_mirror_and_window() -> Result<()> {
+    let db = VigilDb::new(&test_database_url()?).await?;
+    db.init().await?;
+    db.init_security_tables().await?;
+
+    let node_ip = format!("198.51.100.{}", 120 + (Uuid::new_v4().as_bytes()[0] % 80));
+    let terminal_ip = format!("203.0.113.{}", 120 + (Uuid::new_v4().as_bytes()[1] % 80));
+    let base_time = Utc::now() - Duration::minutes(10);
+    let pre_mirror_time = base_time - Duration::hours(3);
+
+    // 1. Normal outbound pass establishes node outbound mirror baseline at `base_time`.
+    let pass_in_id = Uuid::new_v4();
+    let pass_out_id = Uuid::new_v4();
+    let pass_chain_id = Uuid::new_v4().to_string();
+    // 2. Pre-mirror hop 3 hours before outbound baseline -> must be `unconfirmed`, NOT `vendor_only`.
+    let pre_id = Uuid::new_v4();
+    let pre_chain_id = Uuid::new_v4().to_string();
+    // 3. Risky hop followed by terminal RCPT 550 (unlinked, no Message-ID) -> gateway passed (`terminal_rcpt_rejected`), revealed in `vigilyx_only`!
+    let rcpt550_in_id = Uuid::new_v4();
+    let rcpt550_out_id = Uuid::new_v4();
+    let rcpt550_chain_id = Uuid::new_v4().to_string();
+    // 4. Safe hop followed by unlinked capture-gap session (`smtp_stream_gap`) -> `unconfirmed`, NOT `vendor_only`!
+    let gap_in_id = Uuid::new_v4();
+    let gap_out_id = Uuid::new_v4();
+    let gap_chain_id = Uuid::new_v4().to_string();
+
+    for (sid, client, server, ts, mid, mf, rcpt, threat) in [
+        (
+            pass_in_id,
+            "192.0.2.10",
+            node_ip.as_str(),
+            base_time,
+            Some("<pass@example.test>"),
+            "sender@example.test",
+            r#"["user@example.test"]"#,
+            Some(ThreatLevel::Safe),
+        ),
+        (
+            pass_out_id,
+            node_ip.as_str(),
+            terminal_ip.as_str(),
+            base_time + Duration::seconds(1),
+            Some("<pass@example.test>"),
+            "sender@example.test",
+            r#"["user@example.test"]"#,
+            None,
+        ),
+        (
+            pre_id,
+            "192.0.2.11",
+            node_ip.as_str(),
+            pre_mirror_time,
+            Some("<premirror@example.test>"),
+            "premirror@example.test",
+            r#"["user@example.test"]"#,
+            Some(ThreatLevel::Safe),
+        ),
+        (
+            rcpt550_in_id,
+            "192.0.2.12",
+            node_ip.as_str(),
+            base_time + Duration::seconds(10),
+            Some("<rcpt550@example.test>"),
+            "phish@attacker.example",
+            r#"["nonexistent@example.test"]"#,
+            Some(ThreatLevel::High),
+        ),
+        (
+            gap_in_id,
+            "192.0.2.13",
+            node_ip.as_str(),
+            base_time + Duration::seconds(20),
+            Some("<gap@example.test>"),
+            "partner@partner.example",
+            r#"["user@example.test"]"#,
+            Some(ThreatLevel::Safe),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions \
+             (id, protocol, client_ip, client_port, server_ip, server_port, started_at, started_at_ts, \
+              status, total_bytes, mail_from, rcpt_to, subject, message_id, content, content_is_complete) \
+             VALUES ($1, 'SMTP', $2, 2525, $3, 25, $4, $4::timestamptz, 'Completed', 512, $5, $6, 'fixture', $7, '{}'::jsonb, TRUE)",
+        )
+        .bind(sid.to_string())
+        .bind(client)
+        .bind(server)
+        .bind(ts.to_rfc3339())
+        .bind(mf)
+        .bind(rcpt)
+        .bind(mid)
+        .execute(db.pool())
+        .await?;
+
+        if let Some(level) = threat {
+            let mut verdict = make_verdict(sid, Uuid::new_v4(), ts);
+            verdict.threat_level = level;
+            db.insert_verdict(&verdict).await?;
+        }
+    }
+
+    // Insert delivery chains & hops for the 4 messages
+    for (chain_id, first_sid, ts, level, hops) in [
+        (
+            &pass_chain_id,
+            pass_in_id,
+            base_time,
+            "safe",
+            vec![
+                (pass_in_id, 0i32, "192.0.2.10", node_ip.as_str(), base_time),
+                (
+                    pass_out_id,
+                    1i32,
+                    node_ip.as_str(),
+                    terminal_ip.as_str(),
+                    base_time + Duration::seconds(1),
+                ),
+            ],
+        ),
+        (
+            &pre_chain_id,
+            pre_id,
+            pre_mirror_time,
+            "safe",
+            vec![(
+                pre_id,
+                0i32,
+                "192.0.2.11",
+                node_ip.as_str(),
+                pre_mirror_time,
+            )],
+        ),
+        (
+            &rcpt550_chain_id,
+            rcpt550_in_id,
+            base_time + Duration::seconds(10),
+            "high",
+            vec![(
+                rcpt550_in_id,
+                0i32,
+                "192.0.2.12",
+                node_ip.as_str(),
+                base_time + Duration::seconds(10),
+            )],
+        ),
+        (
+            &gap_chain_id,
+            gap_in_id,
+            base_time + Duration::seconds(20),
+            "safe",
+            vec![(
+                gap_in_id,
+                0i32,
+                "192.0.2.13",
+                node_ip.as_str(),
+                base_time + Duration::seconds(20),
+            )],
+        ),
+    ] {
+        let verdict_id: String =
+            sqlx::query_scalar("SELECT id FROM security_verdicts WHERE session_id = $1 LIMIT 1")
+                .bind(first_sid.to_string())
+                .fetch_one(db.pool())
+                .await?;
+        let last_ts = hops.last().unwrap().4;
+        sqlx::query(
+            "INSERT INTO email_delivery_chains \
+             (chain_id, fingerprint, first_session_id, first_seen_at, first_server_ip, \
+              first_verdict_id, first_threat_level, last_seen_at, hop_count, created_at, updated_at) \
+             VALUES ($1, $1, $2, $3, $4, $5, $6, $7, $8, $3, $7)",
+        )
+        .bind(chain_id)
+        .bind(first_sid.to_string())
+        .bind(ts.to_rfc3339())
+        .bind(&node_ip)
+        .bind(&verdict_id)
+        .bind(level)
+        .bind(last_ts.to_rfc3339())
+        .bind(hops.len() as i32)
+        .execute(db.pool())
+        .await?;
+
+        for (sid, idx, cip, sip, hts) in hops {
+            sqlx::query(
+                "INSERT INTO email_delivery_hops \
+                 (session_id, chain_id, fingerprint, first_session_id, hop_index, client_ip, server_ip, \
+                  observed_at, first_hop_threat_level, verdict_origin, dangerous_forwarded) \
+                 VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, 'native', FALSE)",
+            )
+            .bind(sid.to_string())
+            .bind(chain_id)
+            .bind(first_sid.to_string())
+            .bind(idx)
+            .bind(cip)
+            .bind(sip)
+            .bind(hts.to_rfc3339())
+            .bind(level)
+            .execute(db.pool())
+            .await?;
+        }
+    }
+
+    // Now insert the unlinked terminal RCPT 550 session and the capture-gap session;
+    // the trigger must automatically reconcile both upstream gateway hops.
+    let rcpt550_dialog = serde_json::json!({
+        "smtp_dialog": [
+            {"direction": "outbound", "command": "MAIL FROM:<phish@attacker.example>"},
+            {"direction": "outbound", "command": "RCPT TO:<nonexistent@example.test>"},
+            {"direction": "inbound", "command": "250 OK"},
+            {"direction": "inbound", "command": "550 事务failed"},
+            {"direction": "inbound", "command": "503 CommandError"}
+        ]
+    });
+    sqlx::query(
+        "INSERT INTO sessions \
+         (id, protocol, client_ip, client_port, server_ip, server_port, started_at, started_at_ts, \
+          status, total_bytes, mail_from, rcpt_to, message_id, content, content_is_complete) \
+         VALUES ($1, 'SMTP', $2, 33333, $3, 25, $4, $4::timestamptz, 'Completed', 420, \
+                 'phish@attacker.example', '[\"nonexistent@example.test\"]', NULL, $5, FALSE)",
+    )
+    .bind(rcpt550_out_id.to_string())
+    .bind(&node_ip)
+    .bind(&terminal_ip)
+    .bind((base_time + Duration::seconds(11)).to_rfc3339())
+    .bind(&rcpt550_dialog)
+    .execute(db.pool())
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO sessions \
+         (id, protocol, client_ip, client_port, server_ip, server_port, started_at, started_at_ts, \
+          status, total_bytes, mail_from, rcpt_to, message_id, error_reason, content, content_is_complete) \
+         VALUES ($1, 'SMTP', $2, 33334, $3, 25, $4, $4::timestamptz, 'Completed', 24000, \
+                 'partner@partner.example', '[\"user@example.test\"]', NULL, 'inspection:smtp_stream_gap', '{}'::jsonb, FALSE)",
+    )
+    .bind(gap_out_id.to_string())
+    .bind(&node_ip)
+    .bind(&terminal_ip)
+    .bind((base_time + Duration::seconds(21)).to_rfc3339())
+    .execute(db.pool())
+    .await?;
+
+    let stats = db
+        .get_security_stats_with_terminal_mail_servers_for_test(vec![terminal_ip.clone()])
+        .await?;
+    let node = stats
+        .delivery_node_comparisons
+        .iter()
+        .find(|n| n.server_ips.iter().any(|ip| ip == &node_ip))
+        .context("test node must appear in delivery comparison")?;
+
+    // pass_chain + rcpt550_chain are gateway-passed (comparable_total=2, vendor_passed_total=2);
+    // pre_chain + gap_chain are unconfirmed (vendor_unconfirmed_total=2, vendor_blocked_total=0)!
+    assert_eq!(node.comparable_total, 2, "node={node:?}");
+    assert_eq!(node.vendor_passed_total, 2, "node={node:?}");
+    assert_eq!(node.terminal_delivered_total, 1, "node={node:?}");
+    assert_eq!(node.vendor_blocked_total, 0, "node={node:?}");
+    assert_eq!(node.vendor_only_threat_total, 0, "node={node:?}");
+    assert_eq!(node.vigilyx_only_threat_total, 1, "node={node:?}");
+    assert_eq!(node.vendor_unconfirmed_total, 2, "node={node:?}");
+
+    let (vigilyx_only_items, vigilyx_only_total) = db
+        .list_delivery_risk_details_with_terminal_mail_servers_for_test(
+            DeliveryRiskDetailKind::VigilyxOnly,
+            Some(&node_ip),
+            &stats.delivery_stats_as_of,
+            10,
+            0,
+            vec![terminal_ip.clone()],
+        )
+        .await?;
+    assert_eq!(vigilyx_only_total, 1);
+    assert_eq!(vigilyx_only_items[0].session_id, rcpt550_in_id.to_string());
+    assert_eq!(
+        vigilyx_only_items[0].action_evidence,
+        "terminal_rcpt_rejected"
+    );
+
+    let (unconfirmed_items, unconfirmed_total) = db
+        .list_delivery_risk_details_with_terminal_mail_servers_for_test(
+            DeliveryRiskDetailKind::Unconfirmed,
+            Some(&node_ip),
+            &stats.delivery_stats_as_of,
+            10,
+            0,
+            vec![terminal_ip.clone()],
+        )
+        .await?;
+    assert_eq!(unconfirmed_total, 2);
+    assert!(
+        unconfirmed_items
+            .iter()
+            .all(|item| item.action_evidence == "unconfirmed")
+    );
+
+    let stats_24h = db
+        .get_security_stats_with_terminal_mail_servers_and_window_for_test(
+            vec![terminal_ip.clone()],
+            vigilyx_db::DeliveryStatsWindow::Hours24,
+        )
+        .await?;
+    assert_eq!(stats_24h.delivery_stats_scope, "24h");
+
+    // Cleanup fixture rows
+    let chain_ids = vec![
+        &pass_chain_id,
+        &pre_chain_id,
+        &rcpt550_chain_id,
+        &gap_chain_id,
+    ];
+    let session_ids = vec![
+        pass_in_id.to_string(),
+        pass_out_id.to_string(),
+        pre_id.to_string(),
+        rcpt550_in_id.to_string(),
+        rcpt550_out_id.to_string(),
+        gap_in_id.to_string(),
+        gap_out_id.to_string(),
+    ];
+    sqlx::query("DELETE FROM email_delivery_hops WHERE chain_id = ANY($1)")
+        .bind(&chain_ids)
+        .execute(db.pool())
+        .await?;
+    sqlx::query("DELETE FROM email_delivery_chains WHERE chain_id = ANY($1)")
+        .bind(&chain_ids)
+        .execute(db.pool())
+        .await?;
+    sqlx::query("DELETE FROM security_verdicts WHERE session_id = ANY($1)")
+        .bind(&session_ids)
+        .execute(db.pool())
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE id = ANY($1)")
+        .bind(&session_ids)
+        .execute(db.pool())
+        .await?;
     Ok(())
 }

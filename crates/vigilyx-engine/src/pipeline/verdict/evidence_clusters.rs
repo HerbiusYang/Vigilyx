@@ -877,8 +877,7 @@ fn builtin_observation_only(result: &ModuleResult, category: &str) -> bool {
             | "html_visual_text_uncovered"
             | "html_external_visual_unresolved"
             | "transactional_notice"
-            | "attachment_delivery_observed"
-            | "invoice_spam",
+            | "attachment_delivery_observed",
         ) => true,
         ("url_sandbox_scan", "sandbox_url_network_observed" | "scan_incomplete") => true,
         ("process_sandbox_scan", "scan_incomplete") => true,
@@ -1886,23 +1885,46 @@ fn forged_sender_compounds(
                     .any(|category| wanted.contains(&category.as_str()))
         })
     };
+    let has_category = |module: &str, wanted: &[&str]| {
+        results.get(module).is_some_and(|result| {
+            result
+                .categories
+                .iter()
+                .any(|category| wanted.contains(&category.as_str()))
+        })
+    };
+    let unauthenticated = has_category(
+        "header_scan",
+        &[
+            "no_auth_results",
+            "dkim_unverified",
+            "untrusted_auth_results",
+            "auth_spf_fail",
+            "auth_dmarc_fail",
+            "auth_spf_dmarc_fail",
+            "no_received",
+        ],
+    );
+    let display_name_spoof = flagged(
+        "header_scan",
+        &["display_name_spoof", "brand_spoof_reply_to"],
+    ) || flagged("identity_anomaly", &["display_name_spoof"]);
     let forged_sender = flagged("header_scan", &["envelope_spoofing"])
         || flagged("identity_anomaly", &["envelope_mismatch"])
         || (flagged("header_scan", &["domain_mismatch"])
             && flagged("header_scan", &["no_received"]))
         || (flagged("identity_anomaly", &["random_domain"])
             && flagged("identity_anomaly", &["random_sender"]));
-    if !forged_sender {
+    let unauthenticated_mismatch = flagged("header_scan", &["domain_mismatch"]) && unauthenticated;
+    if !forged_sender && !unauthenticated_mismatch {
         return Vec::new();
     }
     // Tracking parameters, redirects and long URLs are ordinary marketing
     // structure; only recipient-bound or obfuscated destinations qualify.
-    let targeted_link = flagged(
+    let strong_targeted_link = flagged(
         "link_content",
         &[
             "recipient_in_url",
-            "dga_random_domain",
-            "url_typo",
             "at_sign_obfuscation",
             "org_domain_mimicry",
             "idn_homograph",
@@ -1911,6 +1933,8 @@ fn forged_sender_compounds(
         "link_scan",
         &["href_text_mismatch", "ip_url", "userinfo_in_url"],
     );
+    let targeted_link =
+        strong_targeted_link || flagged("link_content", &["dga_random_domain", "url_typo"]);
     let account_lure = admitted.contains("account_security_phishing")
         || admitted.contains("targeted_credential_phishing");
     let identity_high = results
@@ -1923,22 +1947,27 @@ fn forged_sender_compounds(
                 .iter()
                 .any(|category| !category.starts_with("gateway_") && admitted.contains(category))
     });
-    let unauthenticated = flagged(
-        "header_scan",
-        &[
-            "no_auth_results",
-            "dkim_unverified",
-            "untrusted_auth_results",
-            "no_received",
-        ],
-    );
+
+    // When normal Received headers are present, `domain_mismatch` + unauthenticated
+    // still indicates forged-brand phishing once paired with an account lure,
+    // brand display-name spoof, admitted content lure, high identity anomaly,
+    // or a strong targeted/obfuscated link (excluding weak URL heuristics alone
+    // so ordinary ESP newsletters with Reply-To routing stay unaffected).
+    let received_forged_brand = unauthenticated_mismatch
+        && (account_lure
+            || display_name_spoof
+            || content_lure
+            || identity_high
+            || strong_targeted_link);
 
     let mut compounds = Vec::new();
-    if account_lure {
+    if (forged_sender || received_forged_brand) && account_lure {
         compounds.push(FORGED_SENDER_ACCOUNT_LURE);
     }
-    if targeted_link {
-        compounds.push(if identity_high || content_lure {
+    if (forged_sender && targeted_link)
+        || (received_forged_brand && (targeted_link || display_name_spoof))
+    {
+        compounds.push(if identity_high || content_lure || display_name_spoof {
             FORGED_SENDER_LINK_LURE_CORROBORATED
         } else {
             FORGED_SENDER_LINK_LURE
@@ -2328,18 +2357,20 @@ fn detect_scenarios_with_patterns(
     }
 
     if categories.iter().any(|category| {
-        matches!(
-            category.as_str(),
-            "external_impersonation"
-                | "domain_mismatch"
-                | "idn_homograph"
-                | "mixed_script_domain"
-                | "at_sign_obfuscation"
-                | "org_domain_mimicry"
-                | "url_typo"
-                | "attachment_phishing_url"
-                | "ip_action_target"
-        )
+        category.starts_with("domain_impersonation_")
+            || matches!(
+                category.as_str(),
+                "external_impersonation"
+                    | "domain_mismatch"
+                    | "idn_homograph"
+                    | "mixed_script_domain"
+                    | "at_sign_obfuscation"
+                    | "org_domain_mimicry"
+                    | "url_typo"
+                    | "attachment_phishing_url"
+                    | "ip_action_target"
+                    | "domain_impersonation"
+            )
     }) || context.has_high_risk_credential_target_signal
         || context.has_brand_sender_target_mismatch_signal
     {
@@ -2473,6 +2504,11 @@ fn extract_alignment_score(results: &HashMap<String, ModuleResult>) -> f64 {
 fn map_signal(module_id: &str, category: &str) -> Option<MappedSignal> {
     match module_id {
         "domain_verify" => None,
+        "domain_impersonation" => Some(MappedSignal {
+            cluster: EvidenceClusterId::SenderIdentityAuthenticity,
+            family: "domain_impersonation",
+            scale: 0.88,
+        }),
         "content_scan" => map_content_signal(category),
         "attach_content" => map_attach_content_signal(category),
         "attach_scan" => match category {
@@ -2546,7 +2582,6 @@ fn map_signal(module_id: &str, category: &str) -> Option<MappedSignal> {
         "link_content" => map_link_content_signal(category),
         "link_reputation" => map_link_reputation_signal(category),
         "semantic_scan" => map_semantic_signal(category),
-        "toad_detect" => map_toad_signal(category),
         "anomaly_detect" => match category {
             "no_recipients" | "recipient_metadata_incomplete" => None,
             "mailbox_enumeration_probe" => Some(MappedSignal {
@@ -2717,6 +2752,7 @@ fn map_content_signal(category: &str) -> Option<MappedSignal> {
         | "account_security_phishing"
         | "pii_collection_lure"
         | "subsidy_fraud"
+        | "invoice_spam"
         | "invoice_fraud"
         | "adult_content_lure"
         | "obfuscated_domain_lure" => Some(MappedSignal {
@@ -2830,6 +2866,11 @@ fn map_header_signal(category: &str) -> Option<MappedSignal> {
         // from this routing observation alone. Compound spoof/lure scenarios
         // still consume `has_header_spoof_signal` below.
         "domain_mismatch" => None,
+        category if category.starts_with("domain_impersonation_") => Some(MappedSignal {
+            cluster: EvidenceClusterId::SenderIdentityAuthenticity,
+            family: "domain_impersonation",
+            scale: 0.88,
+        }),
         "brand_spoof_reply_to"
         | "known_impersonation_domain"
         | "display_name_spoof"
@@ -3088,6 +3129,7 @@ pub(super) fn is_breaker_eligible_signal(module_id: &str, category: &str) -> boo
             | "blacklisted_domain"
             | "blacklisted_parent_domain"
             | "known_impersonation_domain"
+            | "domain_impersonation"
             | "brand_spoof_reply_to"
             | "targeted_credential_phishing"
             | "device_code_phishing_combo"
@@ -3133,12 +3175,15 @@ fn is_semantic_coverage_category(category: &str) -> bool {
 }
 
 fn map_semantic_signal(category: &str) -> Option<MappedSignal> {
-    // The local text classifier was trained on research corpora without
-    // Chinese benign controls; it stays a module-level review signal until
-    // its false-positive rate is validated on real traffic.
+    // The local text classifier and standalone semantic intent model stay
+    // outside raw D-S belief so benign financial/business mail and DSN bounces
+    // cannot raise Low/Medium alerts alone. `semantic_intent_model` still
+    // participates through the corroboration-gated, DSN-suppressed
+    // `semantic_intent_review_policy_v2` in `clustered_ds_v2`.
     if is_semantic_coverage_category(category)
         || category == "repetitive_template_text"
         || category == crate::semantic::TEXT_CLASSIFIER_CATEGORY
+        || category == crate::semantic::INTENT_MODEL_CATEGORY
     {
         return None;
     }
@@ -3146,21 +3191,6 @@ fn map_semantic_signal(category: &str) -> Option<MappedSignal> {
         cluster: EvidenceClusterId::SocialEngineeringIntent,
         family: social_family(category),
         scale: social_scale(category),
-    })
-}
-
-fn map_toad_signal(category: &str) -> Option<MappedSignal> {
-    let scale = match category {
-        "toad_combo" => 0.92,
-        "toad_callback_verb" => 0.72,
-        "toad_urgency_phrase" | "toad_brand_impersonation" => 0.68,
-        "toad_phone_present" => 0.52,
-        _ => return None,
-    };
-    Some(MappedSignal {
-        cluster: EvidenceClusterId::SocialEngineeringIntent,
-        family: "toad_callback_phishing",
-        scale,
     })
 }
 
@@ -5998,6 +6028,7 @@ mod tests {
             "semantic_review_required",
             "repetitive_template_text",
             crate::semantic::TEXT_CLASSIFIER_CATEGORY,
+            crate::semantic::INTENT_MODEL_CATEGORY,
         ] {
             assert!(
                 map_semantic_signal(category).is_none(),
@@ -6526,6 +6557,15 @@ mod tests {
     }
 
     #[test]
+    fn invoice_spam_enters_social_cluster_as_low_risk_observation() {
+        let mapped = map_content_signal("invoice_spam")
+            .expect("invoice-spam findings should contribute low-risk evidence");
+        assert_eq!(mapped.cluster, EvidenceClusterId::SocialEngineeringIntent);
+        assert_eq!(mapped.family, "financial_fraud_intent");
+        assert_eq!(mapped.scale, 0.66);
+    }
+
+    #[test]
     fn stage_a_generic_phishing_demotion_keeps_named_link_anchor_actionable() {
         let session = make_session(
             "Synthetic account verification",
@@ -6573,6 +6613,83 @@ mod tests {
                 .categories
                 .iter()
                 .any(|category| category == "phishing")
+        );
+    }
+
+    #[test]
+    fn test_header_domain_impersonation_affix_spoof_maps_to_sender_identity_cluster() {
+        let mapped = map_signal("header_scan", "domain_impersonation_affix_spoof")
+            .expect("header_scan domain_impersonation_affix_spoof must enter fusion");
+        assert_eq!(
+            mapped.cluster,
+            EvidenceClusterId::SenderIdentityAuthenticity
+        );
+        assert_eq!(mapped.family, "domain_impersonation");
+        assert!(mapped.scale >= 0.80);
+    }
+
+    #[test]
+    fn test_forged_sender_compounds_with_received_headers_catches_unauth_brand_spoof() {
+        let mut session = make_session(
+            "Security notice",
+            "Please review your account.",
+            "notice@sender.example",
+        );
+        session.content.headers.push((
+            "Received".to_string(),
+            "from mail.sender.example (203.0.113.15) by mx.bank.example".to_string(),
+        ));
+
+        let mut header = make_result(
+            "header_scan",
+            Pillar::Package,
+            ThreatLevel::Low,
+            &["domain_mismatch", "no_auth_results", "display_name_spoof"],
+        );
+        header.details = json!({ "score": 0.35 });
+
+        let results = HashMap::from([("header_scan".to_string(), header)]);
+        let normalized = normalize_results(Some(&session), &results, &VerdictConfig::default());
+        assert!(
+            normalized
+                .scenario
+                .admitted_categories
+                .contains(FORGED_SENDER_LINK_LURE_CORROBORATED),
+            "unauthenticated domain_mismatch + display_name_spoof with Received headers must emit compound: {:?}",
+            normalized.scenario.admitted_categories
+        );
+
+        // Benign ESP mail with weak url_typo only (no display_name_spoof/content_lure/strong link) must not fire.
+        let mut esp_header = make_result(
+            "header_scan",
+            Pillar::Package,
+            ThreatLevel::Low,
+            &["domain_mismatch", "dkim_unverified"],
+        );
+        esp_header.details = json!({ "score": 0.25 });
+        let mut esp_link = make_result(
+            "link_content",
+            Pillar::Link,
+            ThreatLevel::Low,
+            &["url_typo"],
+        );
+        esp_link.details = json!({ "score": 0.20 });
+        let esp_results = HashMap::from([
+            ("header_scan".to_string(), esp_header),
+            ("link_content".to_string(), esp_link),
+        ]);
+        let esp_normalized =
+            normalize_results(Some(&session), &esp_results, &VerdictConfig::default());
+        assert!(
+            !esp_normalized
+                .scenario
+                .admitted_categories
+                .contains(FORGED_SENDER_LINK_LURE)
+                && !esp_normalized
+                    .scenario
+                    .admitted_categories
+                    .contains(FORGED_SENDER_LINK_LURE_CORROBORATED),
+            "ordinary ESP Reply-To mismatch + weak url_typo must not emit forged_sender compound"
         );
     }
 }
