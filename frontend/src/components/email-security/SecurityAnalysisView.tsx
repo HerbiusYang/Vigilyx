@@ -1425,11 +1425,14 @@ function ModuleExpandedContent({ mr }: { mr: ModuleResult }) {
   const textClassifier = getTextClassifierData(mr)
   const intentModel = getIntentModelData(mr)
   const attachmentSemantics = getAttachmentSemanticData(mr)
+  const summary = mr.module_id === 'verdict'
+    ? mr.summary.replace(/^Composite verdict:\s*/i, `${t('emailSecurity.preFusionSummaryPrefix')} `)
+    : mr.summary
 
   return (
     <div style={{ padding: '4px 12px 10px 26px' }}>
       <p style={{ fontSize: 12, color: 'rgba(255,255,255,0.5)', margin: '0 0 6px', lineHeight: 1.5 }}>
-        {mr.summary}
+        {summary}
       </p>
 
       {/* BPA bar */}

@@ -492,7 +492,12 @@ export function OutboundEmailReviewsTab({ privacyMode }: { privacyMode: boolean 
                   <div className="ds3-meta-cell"><span className="ds3-meta-label">{t('dataSecurity.outboundClient')}</span><span className="ds3-meta-value">{maskIp(detail.client_ip, privacyMode)}</span></div>
                   <div className="ds3-meta-cell"><span className="ds3-meta-label">{t('dataSecurity.outboundSender')}</span><span className="ds3-meta-value">{maskMailbox(detail.mail_from, privacyMode)}</span></div>
                   <div className="ds3-meta-cell"><span className="ds3-meta-label">{t('dataSecurity.outboundRecipients')}</span><span className="ds3-meta-value">{privacyMode ? t('dataSecurity.outboundDomainCount', { count: detail.external_recipient_domains.length }) : detail.external_recipient_domains.join(', ') || '—'}</span></div>
-                  <div className="ds3-meta-cell"><span className="ds3-meta-label">{t('dataSecurity.outboundDelivery')}</span><span className="ds3-meta-value">{detail.delivery_status || '—'}</span></div>
+                  <div className="ds3-meta-cell">
+                    <span className="ds3-meta-label">{t('dataSecurity.outboundDelivery')}</span>
+                    <span className="ds3-meta-value">{detail.delivery_status
+                      ? t(`dataSecurity.deliveryStates.${detail.delivery_status}`, { defaultValue: detail.delivery_status })
+                      : '—'}</span>
+                  </div>
                 </div>
                 {detail.audit_class === 'outbound_candidate' && <div className="ds3-outbound-inspection-reason" role="status">
                   <h4 className="ds3-outbound-detail-title">{t('dataSecurity.outboundAttributionPending')}</h4>

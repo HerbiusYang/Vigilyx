@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-#[cfg(test)]
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, Semaphore, broadcast, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
@@ -14,7 +14,7 @@ use vigilyx_core::models::{
     is_ip_in_cidrs,
 };
 use vigilyx_core::security::{
-    InlineVerdictResponse, SecurityVerdict, ThreatLevel, VerdictDisposition,
+    InlineVerdictResponse, InspectionCoverage, SecurityVerdict, ThreatLevel, VerdictDisposition,
 };
 use vigilyx_db::VigilDb;
 
@@ -27,7 +27,7 @@ use crate::metrics::EngineMetrics;
 use crate::modules::registry::build_module_registry;
 use crate::orchestrator::{
     MODULE_DEPENDENCY_UNAVAILABLE_CATEGORY, MODULE_EXECUTION_FAILED_CATEGORY,
-    MODULE_EXECUTION_TIMEOUT_CATEGORY, PipelineOrchestrator,
+    MODULE_EXECUTION_TIMEOUT_CATEGORY, PipelineExecutionOutcome, PipelineOrchestrator,
 };
 use crate::temporal::temporal_analyzer::TemporalAnalyzer;
 use crate::whitelist::WhitelistManager;
@@ -43,10 +43,6 @@ use crate::data_security::email_review::{
 #[cfg(test)]
 type MessageDedupKey = (String, [u8; 32]);
 
-/// Synchronous MTA work is intentionally bounded to local detectors. Remote
-/// NLP/intel/landing-page work is run by the full pipeline after SMTP has
-/// received a provisional, evidence-based response.
-const INLINE_MAX_PRIORITY: u8 = 90;
 const DEFAULT_INLINE_WORKERS: usize = 4;
 const MAX_INLINE_WORKERS: usize = 64;
 const LARGE_YARA_PACK_RULES: usize = 10_000;
@@ -57,16 +53,6 @@ fn resolve_inline_workers(configured: Option<&str>) -> usize {
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| (1..=MAX_INLINE_WORKERS).contains(value))
         .unwrap_or(DEFAULT_INLINE_WORKERS)
-}
-
-fn configured_inline_workers() -> (usize, bool) {
-    let configured = std::env::var("ENGINE_INLINE_WORKERS").ok();
-    let workers = resolve_inline_workers(configured.as_deref());
-    let configured_override = configured
-        .as_deref()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .is_some_and(|value| (1..=MAX_INLINE_WORKERS).contains(&value));
-    (workers, configured_override)
 }
 
 fn resolve_email_pipeline_concurrency(
@@ -426,234 +412,242 @@ fn is_mirror_inbound_session(session: &EmailSession, local_domains: &HashSet<Str
     ) == vigilyx_core::models::MailDirection::Inbound
 }
 
+#[derive(Clone)]
 struct InlineProcessorContext {
-    inline_orchestrator: Arc<PipelineOrchestrator>,
-    full_orchestrator: Arc<PipelineOrchestrator>,
+    orchestrator: Arc<PipelineOrchestrator>,
     config: Arc<PipelineConfig>,
-    engine_db: VigilDb,
-    ioc_manager: IocManager,
-    whitelist_manager: WhitelistManager,
-    disposition_engine: DispositionEngine,
-    metrics: EngineMetrics,
-    temporal_analyzer: Arc<TemporalAnalyzer>,
-    alert_engine: Arc<AlertEngine>,
-    ws_tx: broadcast::Sender<WsMessage>,
-    internal_domains: Arc<RwLock<HashSet<String>>>,
-    temporal_semaphore: Arc<Semaphore>,
-    verdict_count: Arc<AtomicU64>,
-    full_semaphore: Arc<Semaphore>,
+    post_verdict: Arc<PostVerdictContext>,
 }
 
-/// Process one MTA request independently from the dispatcher. A bounded
-/// semaphore in `run_loop` limits the number of these tasks, so a slow inline
-/// scan cannot stall passive sessions or later SMTP requests.
+fn inline_tempfail(session_id: Uuid, summary: impl Into<String>) -> InlineVerdictResponse {
+    InlineVerdictResponse {
+        disposition: VerdictDisposition::Tempfail,
+        threat_level: ThreatLevel::Safe,
+        confidence: 0.0,
+        summary: summary.into(),
+        session_id,
+        verdict_id: None,
+        modules_run: 0,
+        modules_flagged: 0,
+        duration_ms: 0,
+    }
+}
+
+/// SMTP can only disposition mail after the applicable content controls and
+/// all scheduled modules finish. A configuration that disables a required
+/// control is an execution problem even if the DAG itself ran successfully.
+fn delivery_inspection_error(
+    session: &EmailSession,
+    outcome: &PipelineExecutionOutcome,
+) -> Option<String> {
+    if let Some(reason) = outcome.delivery_incomplete_summary() {
+        return Some(reason);
+    }
+
+    let content = &session.content;
+    let has_html = content
+        .body_html
+        .as_ref()
+        .is_some_and(|html| !html.is_empty());
+    let has_attachments = !content.attachments.is_empty();
+    let missing = [
+        ("header_scan", !content.headers.is_empty()),
+        ("mime_scan", true),
+        ("content_scan", true),
+        ("html_scan", has_html),
+        ("attach_scan", has_attachments),
+        ("attach_content", has_attachments),
+        ("link_scan", !content.links.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(module, required)| {
+        (required
+            && outcome.results.get(module).is_none_or(|result| {
+                result
+                    .details
+                    .get("execution_status")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("not_applicable")
+            }))
+        .then_some(module)
+    })
+    .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Some(format!(
+            "Required delivery inspection did not run: {}",
+            missing.join(", ")
+        ));
+    }
+
+    for module in ["av_eml_scan", "av_attach_scan"] {
+        if outcome.results.get(module).is_some_and(|result| {
+            matches!(
+                result
+                    .details
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str),
+                Some("clamav_unavailable" | "clamav_timeout" | "partial_scan_error")
+            )
+        }) {
+            return Some(format!("Configured antivirus unavailable: {module}"));
+        }
+    }
+
+    None
+}
+
+/// Wait for the complete configured graph inside the SMTP deadline. Persist
+/// the verdict and its module results before permitting any delivery action.
 async fn process_inline_request(
     request: InlineVerdictRequest,
     ctx: InlineProcessorContext,
     inline_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let InlineVerdictRequest {
-        session: raw_session,
+        admission,
+        session,
+        raw_eml,
         respond_to,
         deadline,
         quarantine_threshold,
         reject_threshold,
     } = request;
     let start = Instant::now();
-    let session = Arc::new(raw_session);
     let session_id = session.id;
+    if respond_to.is_closed() {
+        return;
+    }
+
+    let domains = Arc::new(ctx.post_verdict.internal_domains.read().await.clone());
+    // Keep the ingress quota for the parsed session alive through audit writes.
+    let _message_lease = raw_eml.clone();
+    let security_ctx =
+        SecurityContext::with_internal_domains(session.clone(), domains).with_raw_eml(raw_eml);
     let remaining = deadline.saturating_duration_since(Instant::now());
-
     if remaining.is_zero() {
-        warn!(session_id = %session_id, "Inline verdict deadline already expired");
-        let _ = respond_to.send(InlineVerdictResponse {
-            disposition: VerdictDisposition::Tempfail,
-            threat_level: ThreatLevel::Safe,
-            confidence: 0.0,
-            summary: "Security analysis timed out — conservative verdict applied (deadline already expired)".into(),
+        let _ = respond_to.send(inline_tempfail(
             session_id,
-            modules_run: 0,
-            modules_flagged: 0,
-            duration_ms: 0,
-        });
+            "Security analysis deadline expired",
+        ));
         return;
     }
 
-    if session_has_authenticated_whitelist_bypass(session.as_ref(), &ctx.whitelist_manager).await {
-        info!(
-            session_id = %session_id,
-            mail_from = session.mail_from.as_deref().unwrap_or(""),
-            client_ip = %session.client_ip,
-            "Skipping whitelisted SMTP inline session"
-        );
-        let _ = respond_to.send(InlineVerdictResponse {
-            disposition: VerdictDisposition::Accept,
-            threat_level: ThreatLevel::Safe,
-            confidence: 1.0,
-            summary: "Session bypassed by whitelist".into(),
-            session_id,
-            modules_run: 0,
-            modules_flagged: 0,
-            duration_ms: start.elapsed().as_millis() as u64,
-        });
-        return;
-    }
-
-    let domains_snapshot = Arc::new(ctx.internal_domains.read().await.clone());
-    let security_ctx = SecurityContext::with_internal_domains(session.clone(), domains_snapshot);
-    let inline_outcome = ctx
-        .inline_orchestrator
+    ctx.post_verdict.metrics.record_session_start();
+    let outcome = ctx
+        .orchestrator
         .execute_with_timeout(&security_ctx, remaining)
         .await;
-    if inline_outcome.timed_out {
-        warn!(
-            session_id = %session_id,
-            timeout_ms = remaining.as_millis() as u64,
-            "Inline verdict hit deadline before full analysis completed"
-        );
-        let _ = respond_to.send(InlineVerdictResponse {
-            disposition: VerdictDisposition::Tempfail,
-            threat_level: ThreatLevel::Safe,
-            confidence: 0.0,
-            summary: format!(
-                "Security analysis timed out — conservative verdict applied (full pipeline incomplete after {}ms)",
-                remaining.as_millis()
-            ),
-            session_id,
-            modules_run: 0,
-            modules_flagged: 0,
-            duration_ms: start.elapsed().as_millis() as u64,
-        });
-        return;
+    let inspection_error = delivery_inspection_error(&session, &outcome);
+    let results = outcome.results;
+    let mut verdict =
+        aggregate_execution_verdict(&session, &ctx.config, &results, inspection_error.as_deref());
+    if let Some(primary) = verdict
+        .fusion_details
+        .as_mut()
+        .and_then(|details| details.primary_result.as_mut())
+    {
+        primary.input_content_sha256 = security_ctx
+            .raw_eml()
+            .map(|raw| hex::encode(Sha256::digest(raw)));
     }
-    if let Some(reason) = inline_outcome.disposition_incomplete_summary() {
-        let dependency_followup = inline_outcome.timed_out_modules.is_empty()
-            && inline_outcome.results.values().any(|result| {
-                result
-                    .categories
-                    .iter()
-                    .any(|category| category == MODULE_DEPENDENCY_UNAVAILABLE_CATEGORY)
-            });
-        warn!(
-            session_id = %session_id,
-            reason = %reason,
-            "Inline verdict pipeline did not complete successfully"
-        );
-        let _ = respond_to.send(InlineVerdictResponse {
-            disposition: VerdictDisposition::Tempfail,
-            threat_level: ThreatLevel::Safe,
-            confidence: 0.0,
-            summary: format!("Security analysis incomplete — temporary failure ({reason})"),
-            session_id,
-            modules_run: inline_outcome.results.len() as u32,
-            modules_flagged: inline_outcome
-                .results
-                .values()
-                .filter(|result| result.threat_level > ThreatLevel::Safe)
-                .count() as u32,
-            duration_ms: start.elapsed().as_millis() as u64,
-        });
-        drop(inline_permit);
-        if dependency_followup {
-            run_inline_full_followup(session, ctx).await;
-        }
-        return;
-    }
-    let results = inline_outcome.results;
-
-    let verdict_result = crate::verdict::aggregate_verdict_with_session(
-        Some(session.as_ref()),
-        session_id,
-        &results,
-        &ctx.config.verdict_config,
-    );
-    let disposition = inline_delivery_disposition(
-        verdict_result.threat_level,
-        crate::verdict::has_incomplete_inspection(&verdict_result),
-        quarantine_threshold,
-        reject_threshold,
-    );
-    let response = InlineVerdictResponse {
-        disposition,
-        threat_level: verdict_result.threat_level,
-        confidence: verdict_result.confidence,
-        summary: verdict_result.summary.clone(),
-        session_id,
-        modules_run: verdict_result.modules_run,
-        modules_flagged: verdict_result.modules_flagged,
-        duration_ms: start.elapsed().as_millis() as u64,
+    drop(security_ctx);
+    let disposition = if inspection_error.is_some() {
+        VerdictDisposition::Tempfail
+    } else {
+        inline_delivery_disposition(
+            verdict.threat_level,
+            verdict.inspection_coverage != InspectionCoverage::Complete
+                || verdict.has_incomplete_inspection(),
+            quarantine_threshold,
+            reject_threshold,
+        )
     };
-
-    info!(
-        session_id = %session_id,
-        threat_level = %verdict_result.threat_level,
-        disposition = %response.disposition,
-        duration_ms = response.duration_ms,
-        "Inline verdict produced"
-    );
-    let _ = respond_to.send(response);
-
-    // The SMTP client has its answer. Release the inline slot before waiting
-    // for the durable full-pipeline follow-up, otherwise slow NLP/intel work
-    // would consume the SMTP worker budget.
-    drop(inline_permit);
-
-    run_inline_full_followup(session, ctx).await;
-}
-
-/// Persist and analyze an MTA message after its inline result is handed to the
-/// SMTP handler. Later analysis is for audit and UI visibility; it never
-/// changes the delivery action selected from the inline result.
-async fn run_inline_full_followup(session: Arc<EmailSession>, ctx: InlineProcessorContext) {
-    let session_id = session.id;
-    if let Err(e) = ctx.engine_db.insert_session(&session).await {
-        error!(session_id = %session_id, "Failed to store MTA session: {e}");
-    }
-
-    let permit = match Arc::clone(&ctx.full_semaphore).acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => {
-            warn!(session_id = %session_id, "Full MTA follow-up skipped: pipeline semaphore closed");
+    let result_refs = results.values().collect::<Vec<_>>();
+    let stored = tokio::time::timeout_at(
+        deadline.into(),
+        ctx.post_verdict
+            .db
+            .store_smtp_inspection(&session, &verdict, &result_refs),
+    )
+    .await;
+    match stored {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            warn!(%session_id, %error, "Failed to persist SMTP inspection");
+            let _ = respond_to.send(inline_tempfail(
+                session_id,
+                "Security analysis storage unavailable",
+            ));
             return;
         }
+        Err(_) => {
+            warn!(%session_id, "SMTP deadline expired before inspection could be persisted");
+            let _ = respond_to.send(inline_tempfail(
+                session_id,
+                "Security analysis deadline expired",
+            ));
+            return;
+        }
+    }
+
+    let response = InlineVerdictResponse {
+        disposition,
+        threat_level: verdict.threat_level,
+        confidence: verdict.confidence,
+        summary: verdict.summary.clone(),
+        session_id,
+        verdict_id: Some(verdict.id),
+        modules_run: verdict.modules_run,
+        modules_flagged: verdict.modules_flagged,
+        duration_ms: start.elapsed().as_millis() as u64,
     };
-    let pv = Arc::new(PostVerdictContext {
-        db: ctx.engine_db,
-        ioc: ctx.ioc_manager,
-        disposition: ctx.disposition_engine,
-        metrics: ctx.metrics,
-        temporal: ctx.temporal_analyzer,
-        alert: ctx.alert_engine,
-        ws_tx: ctx.ws_tx,
-        verdict_count: ctx.verdict_count,
-        temporal_semaphore: ctx.temporal_semaphore,
-        temporal_flush_interval: SecurityEngine::TEMPORAL_FLUSH_INTERVAL,
-        internal_domains: ctx.internal_domains,
-    });
-    run_full_pipeline(ctx.full_orchestrator, ctx.config, session, pv).await;
-    drop(permit);
+    info!(
+        %session_id,
+        verdict_id = %verdict.id,
+        threat_level = %verdict.threat_level,
+        coverage = verdict.inspection_coverage.as_str(),
+        disposition = %response.disposition,
+        "SMTP delivery verdict persisted"
+    );
+    // The durable verdict ends admission for this inspection. The worker
+    // stays bounded while finishing alerts and keeps the message memory lease.
+    drop(admission);
+    let _ = respond_to.send(response);
+
+    // Only side effects such as alerts remain after the SMTP decision.
+    record_module_metrics(&ctx.post_verdict.metrics, &results).await;
+    run_post_verdict(&ctx.post_verdict, &session, &verdict, &results, true).await;
+    drop(inline_permit);
 }
 
-/// Run the complete passive pipeline for a session. MTA inline requests call
-/// this in the background after their bounded fast-tier response, ensuring
-/// slow modules still contribute to the durable verdict and UI evidence.
-async fn run_full_pipeline(
-    orchestrator: Arc<PipelineOrchestrator>,
-    config: Arc<PipelineConfig>,
-    session: Arc<EmailSession>,
-    pv_ctx: Arc<PostVerdictContext>,
+fn aggregate_execution_verdict(
+    session: &EmailSession,
+    config: &PipelineConfig,
+    results: &HashMap<String, crate::module::ModuleResult>,
+    execution_incomplete: Option<&str>,
+) -> SecurityVerdict {
+    let mut verdict = crate::verdict::aggregate_verdict_with_session(
+        Some(session),
+        session.id,
+        results,
+        &config.verdict_config,
+    );
+    if let Some(reason) = execution_incomplete {
+        crate::verdict::apply_incomplete_inspection_policy(
+            &mut verdict,
+            session.source,
+            "inspection_execution_incomplete",
+            reason,
+        );
+    }
+    verdict
+}
+
+async fn record_module_metrics(
+    metrics: &EngineMetrics,
+    results: &HashMap<String, crate::module::ModuleResult>,
 ) {
-    let session_id = session.id;
-    info!(session_id = %session_id, "Processing session through full security pipeline");
-    pv_ctx.metrics.record_session_start();
-
-    let domains_snapshot = Arc::new(pv_ctx.internal_domains.read().await.clone());
-    let ctx = SecurityContext::with_internal_domains(session.clone(), domains_snapshot.clone());
-    let pipeline_outcome = orchestrator.execute_outcome(&ctx).await;
-    let execution_incomplete = pipeline_outcome.disposition_incomplete_summary();
-    let results = pipeline_outcome.results;
-
-    for (module_id, result) in &results {
+    for (module_id, result) in results {
         let failed = result
             .categories
             .iter()
@@ -666,8 +660,7 @@ async fn run_full_pipeline(
             .categories
             .iter()
             .any(|category| category == MODULE_DEPENDENCY_UNAVAILABLE_CATEGORY);
-        pv_ctx
-            .metrics
+        metrics
             .record_module_run(
                 module_id,
                 result.duration_ms,
@@ -676,20 +669,52 @@ async fn run_full_pipeline(
             )
             .await;
     }
+}
 
-    let mut verdict_result = crate::verdict::aggregate_verdict_with_session(
-        Some(session.as_ref()),
-        session_id,
-        &results,
-        &config.verdict_config,
-    );
-    if let Some(reason) = execution_incomplete.as_deref() {
-        crate::verdict::apply_incomplete_inspection_policy(
-            &mut verdict_result,
-            session.source,
-            "inspection_execution_incomplete",
-            reason,
-        );
+/// Analyze passive traffic and explicit rescans, preserving execution status.
+async fn run_full_pipeline(
+    orchestrator: Arc<PipelineOrchestrator>,
+    config: Arc<PipelineConfig>,
+    mut session: Arc<EmailSession>,
+    pv_ctx: Arc<PostVerdictContext>,
+) {
+    let session_id = session.id;
+    info!(session_id = %session_id, "Processing session through full security pipeline");
+    pv_ctx.metrics.record_session_start();
+
+    let domains_snapshot = Arc::new(pv_ctx.internal_domains.read().await.clone());
+    // The quarantine row owns the original. Keep the scanner copy transient.
+    let release_raw = if session.release_rescan.is_some() {
+        Arc::make_mut(&mut session)
+            .content
+            .raw_mime
+            .take()
+            .map(Bytes::from)
+    } else {
+        None
+    };
+    let mut ctx = SecurityContext::with_internal_domains(session.clone(), domains_snapshot.clone());
+    if let Some(raw) = release_raw {
+        ctx = ctx.with_raw_eml(raw);
+    }
+    let pipeline_outcome = orchestrator.execute_outcome(&ctx).await;
+    let execution_incomplete = if session.release_rescan.is_some() {
+        delivery_inspection_error(&session, &pipeline_outcome)
+    } else {
+        pipeline_outcome.disposition_incomplete_summary()
+    };
+    let results = pipeline_outcome.results;
+    record_module_metrics(&pv_ctx.metrics, &results).await;
+    let mut verdict_result =
+        aggregate_execution_verdict(&session, &config, &results, execution_incomplete.as_deref());
+
+    if let Some(release) = session.release_rescan.as_ref()
+        && let Some(primary) = verdict_result
+            .fusion_details
+            .as_mut()
+            .and_then(|details| details.primary_result.as_mut())
+    {
+        primary.input_content_sha256 = Some(release.content_sha256.clone());
     }
 
     info!(
@@ -704,7 +729,8 @@ async fn run_full_pipeline(
     if let Err(e) = pv_ctx.db.insert_session(&session).await {
         error!(session_id = %session_id, "Failed to persist session: {e}");
     }
-    if session.protocol == Protocol::Smtp
+    if session.release_rescan.is_none()
+        && session.protocol == Protocol::Smtp
         && matches!(
             session.source,
             SessionSource::Sniffer | SessionSource::Import
@@ -714,7 +740,7 @@ async fn run_full_pipeline(
         local_domains.sort_unstable();
         let _ = persist_mirror_email_review(&pv_ctx.db, &session, &local_domains, true).await;
     }
-    run_post_verdict(&pv_ctx, &session, &verdict_result, &results).await;
+    run_post_verdict(&pv_ctx, &session, &verdict_result, &results, false).await;
 }
 
 async fn wait_for_first_hop_verdict(
@@ -841,9 +867,11 @@ async fn run_reused_or_fallback_delivery(
 
 // MTA Inline Verdict - (oneshot, vigilyx-core)
 
-/// MTA inline (, tokio oneshot channel)
+/// A deadline-bound SMTP delivery inspection.
 pub struct InlineVerdictRequest {
-    pub session: EmailSession,
+    admission: tokio::sync::OwnedSemaphorePermit,
+    pub session: Arc<EmailSession>,
+    pub raw_eml: Bytes,
     pub respond_to: oneshot::Sender<InlineVerdictResponse>,
     pub deadline: Instant,
 
@@ -856,6 +884,7 @@ pub struct InlineVerdictRequest {
 pub struct SecurityEngine {
     tx: mpsc::Sender<EmailSession>,
     inline_tx: mpsc::Sender<InlineVerdictRequest>,
+    inline_capacity: Arc<Semaphore>,
     pub engine_db: VigilDb,
     pub ioc_manager: IocManager,
     pub whitelist_manager: WhitelistManager,
@@ -879,7 +908,14 @@ impl SecurityEngine {
         ws_tx: broadcast::Sender<WsMessage>,
     ) -> Result<Self, EngineError> {
         let (tx, rx) = mpsc::channel::<EmailSession>(10_000);
-        let (inline_tx, inline_rx) = mpsc::channel::<InlineVerdictRequest>(500);
+        // One waiting request per worker absorbs short bursts and bounds retained MIME.
+        let inline_workers =
+            resolve_inline_workers(std::env::var("ENGINE_INLINE_WORKERS").ok().as_deref());
+        // Admit the idle workers plus one extra wave. A simultaneous burst
+        // can fill both even before the dispatcher gets its first poll.
+        let total_slots = inline_workers * 2;
+        let inline_capacity = Arc::new(Semaphore::new(total_slots));
+        let (inline_tx, inline_rx) = mpsc::channel::<InlineVerdictRequest>(total_slots);
 
         // Schema ownership belongs to the one-shot postgres-migrate service.
         // Runtime API/engine/MTA roles are intentionally non-owners and must
@@ -959,6 +995,30 @@ impl SecurityEngine {
         // Build module registry (async: loads source config from DB)
         let (modules, safe_domains_handle) = build_module_registry(&engine_db).await;
 
+        // An explicitly configured sandbox with invalid connection settings must
+        // not silently disappear from a delivery pipeline.
+        let sandbox_configured =
+            std::env::var("SANDBOX_URL").is_ok_and(|url| !url.trim().is_empty());
+        let url_analysis_enabled =
+            std::env::var("SANDBOX_URL_ANALYSIS_ENABLED").is_ok_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        if !modules.contains_key("sandbox_scan")
+            && pipeline_config.modules.iter().any(|module| {
+                module.enabled
+                    && ((module.id == "sandbox_scan" && sandbox_configured)
+                        || (module.id == "url_sandbox_scan" && url_analysis_enabled))
+            })
+        {
+            return Err(EngineError::Other(
+                "Enabled sandbox inspection requires a valid SANDBOX_URL and SANDBOX_API_TOKEN"
+                    .into(),
+            ));
+        }
+
         // detectwhether AI Module (supports_ai && is_remote)
         let has_ai = modules
             .values()
@@ -970,8 +1030,6 @@ impl SecurityEngine {
 
         // Build orchestrator
         let orchestrator = PipelineOrchestrator::build(&modules, &pipeline_config)?;
-        let inline_orchestrator =
-            PipelineOrchestrator::build_inline(&modules, &pipeline_config, INLINE_MAX_PRIORITY)?;
 
         // Clone subsystems for background task
         let bg_engine_db = engine_db.clone();
@@ -988,8 +1046,8 @@ impl SecurityEngine {
             Self::run_loop(
                 rx,
                 inline_rx,
+                inline_workers,
                 orchestrator,
-                inline_orchestrator,
                 pipeline_config,
                 bg_engine_db,
                 bg_ioc,
@@ -1008,6 +1066,7 @@ impl SecurityEngine {
         Ok(Self {
             tx,
             inline_tx,
+            inline_capacity,
             engine_db,
             ioc_manager,
             whitelist_manager,
@@ -1103,76 +1162,44 @@ impl SecurityEngine {
 
     /// Submit a session for synchronous inline verdict (MTA proxy mode).
 
-    /// Blocks until the engine produces a verdict or the timeout expires.
-    /// On timeout/error: returns Tempfail so the caller can choose fail-open or fail-closed.
+    /// An unavailable or late inspection always defers SMTP delivery.
     pub async fn submit_inline(
         &self,
-        session: EmailSession,
+        session: impl Into<Arc<EmailSession>>,
+        raw_eml: Bytes,
         timeout: std::time::Duration,
         quarantine_threshold: ThreatLevel,
         reject_threshold: ThreatLevel,
     ) -> InlineVerdictResponse {
+        let session = session.into();
         let session_id = session.id;
-        let (resp_tx, resp_rx) = oneshot::channel();
-
-        let req = InlineVerdictRequest {
+        let Ok(admission) = Arc::clone(&self.inline_capacity).try_acquire_owned() else {
+            debug!(%session_id, "SMTP inspection admission full");
+            return inline_tempfail(session_id, "Security analysis temporarily overloaded");
+        };
+        let (respond_to, response) = oneshot::channel();
+        let request = InlineVerdictRequest {
+            admission,
             session,
-            respond_to: resp_tx,
+            raw_eml,
+            respond_to,
             deadline: Instant::now() + timeout,
             quarantine_threshold,
             reject_threshold,
         };
+        let deadline = request.deadline;
 
-        // Inspection failure is a coverage state, not threat evidence. Keep the
-        // evidence-based threat at Safe with zero confidence and enforce the
-        // configured fail-open/fail-closed behavior through Tempfail.
-
-        // Try to send request to inline channel
-        if self.inline_tx.try_send(req).is_err() {
-            warn!(session_id = %session_id, "Inline channel full or closed — unscanned bypass");
-            return InlineVerdictResponse {
-                disposition: VerdictDisposition::Tempfail,
-                threat_level: ThreatLevel::Safe,
-                confidence: 0.0,
-                summary: "Engine overloaded: inline channel full (unscanned)".into(),
-                session_id,
-                modules_run: 0,
-                modules_flagged: 0,
-                duration_ms: 0,
-            };
+        if self.inline_tx.try_send(request).is_err() {
+            warn!(%session_id, "SMTP inspection queue is full or closed");
+            return inline_tempfail(session_id, "Security analysis temporarily overloaded");
         }
 
-        // Wait for response with timeout
-        match tokio::time::timeout(timeout, resp_rx).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => {
-                warn!(session_id = %session_id, "Inline verdict channel dropped — unscanned bypass");
-                InlineVerdictResponse {
-                    disposition: VerdictDisposition::Tempfail,
-                    threat_level: ThreatLevel::Safe,
-                    confidence: 0.0,
-                    summary: "Engine verdict channel dropped (unscanned)".into(),
-                    session_id,
-                    modules_run: 0,
-                    modules_flagged: 0,
-                    duration_ms: 0,
-                }
-            }
+        match tokio::time::timeout_at(deadline.into(), response).await {
+            Ok(Ok(verdict)) => verdict,
+            Ok(Err(_)) => inline_tempfail(session_id, "Security analysis worker unavailable"),
             Err(_) => {
-                warn!(session_id = %session_id, timeout_secs = timeout.as_secs(), "Inline verdict timeout — unscanned bypass");
-                InlineVerdictResponse {
-                    disposition: VerdictDisposition::Tempfail,
-                    threat_level: ThreatLevel::Safe,
-                    confidence: 0.0,
-                    summary: format!(
-                        "Engine verdict timeout after {}s (unscanned)",
-                        timeout.as_secs()
-                    ),
-                    session_id,
-                    modules_run: 0,
-                    modules_flagged: 0,
-                    duration_ms: 0,
-                }
+                warn!(%session_id, "SMTP inspection deadline expired");
+                inline_tempfail(session_id, "Security analysis deadline expired")
             }
         }
     }
@@ -1187,8 +1214,8 @@ impl SecurityEngine {
     async fn run_loop(
         mut rx: mpsc::Receiver<EmailSession>,
         mut inline_rx: mpsc::Receiver<InlineVerdictRequest>,
+        inline_workers: usize,
         orchestrator: PipelineOrchestrator,
-        inline_orchestrator: PipelineOrchestrator,
         config: PipelineConfig,
         engine_db: VigilDb,
         ioc_manager: IocManager,
@@ -1202,7 +1229,6 @@ impl SecurityEngine {
     ) {
         // Shared state for concurrent processing
         let orchestrator = Arc::new(orchestrator);
-        let inline_orchestrator = Arc::new(inline_orchestrator);
         let config = Arc::new(config);
         // Track (last_analyzed_time, was_completed) to allow re-analysis when
         // a session transitions from Active → Completed with full email content.
@@ -1254,79 +1280,55 @@ impl SecurityEngine {
         // JoinSet tracks in-flight per-email tasks for graceful shutdown
         let mut inflight = tokio::task::JoinSet::new();
         let mut dedup_cleanup_counter: u64 = 0;
-        let (inline_workers, inline_workers_override) = configured_inline_workers();
         let inline_semaphore = Arc::new(Semaphore::new(inline_workers));
         info!(
             inline_workers,
-            inline_workers_override, "Engine inline SMTP worker capacity"
+            "Engine inline SMTP worker capacity and queue depth"
         );
 
+        let inline_ctx = InlineProcessorContext {
+            orchestrator: Arc::clone(&orchestrator),
+            config: Arc::clone(&config),
+            post_verdict: Arc::new(PostVerdictContext {
+                db: engine_db.clone(),
+                ioc: ioc_manager.clone(),
+                disposition: disposition_engine.clone(),
+                metrics: metrics.clone(),
+                temporal: Arc::clone(&temporal_analyzer),
+                alert: Arc::clone(&alert_engine),
+                ws_tx: ws_tx.clone(),
+                internal_domains: Arc::clone(&internal_domains),
+                temporal_semaphore: Arc::clone(&temporal_semaphore),
+                verdict_count: Arc::clone(&verdict_count),
+                temporal_flush_interval: Self::TEMPORAL_FLUSH_INTERVAL,
+            }),
+        };
+
         loop {
+            // Reap completed tasks without blocking the receive loop
+            while let Some(result) = inflight.try_join_next() {
+                if let Err(e) = result {
+                    error!("Email processing task panicked: {}", e);
+                }
+            }
+
             // Select: inline requests have priority (biased)
             let event = tokio::select! {
                 biased;
-                Some(inline_req) = inline_rx.recv() => Some(Ok(inline_req)),
+                Some(work) = async {
+                    // Take capacity before draining the bounded channel. No
+                    // queued message needs a task of its own.
+                    let permit = Arc::clone(&inline_semaphore).acquire_owned().await.ok()?;
+                    inline_rx.recv().await.map(|request| (request, permit))
+                } => Some(Ok(work)),
                 Some(session) = rx.recv() => Some(Err(session)),
                 else => None,
             };
 
             let Some(event) = event else { break };
             let session = match event {
-                Ok(inline_req) => {
-                    let session_id = inline_req.session.id;
-                    let deadline = inline_req.deadline;
-                    let inline_ctx = InlineProcessorContext {
-                        inline_orchestrator: Arc::clone(&inline_orchestrator),
-                        full_orchestrator: Arc::clone(&orchestrator),
-                        config: Arc::clone(&config),
-                        engine_db: engine_db.clone(),
-                        ioc_manager: ioc_manager.clone(),
-                        whitelist_manager: whitelist_manager.clone(),
-                        disposition_engine: disposition_engine.clone(),
-                        metrics: metrics.clone(),
-                        temporal_analyzer: Arc::clone(&temporal_analyzer),
-                        alert_engine: Arc::clone(&alert_engine),
-                        ws_tx: ws_tx.clone(),
-                        internal_domains: Arc::clone(&internal_domains),
-                        temporal_semaphore: Arc::clone(&temporal_semaphore),
-                        verdict_count: Arc::clone(&verdict_count),
-                        full_semaphore: Arc::clone(&semaphore),
-                    };
-                    let inline_semaphore = Arc::clone(&inline_semaphore);
-                    inflight.spawn(async move {
-                        // Queue within the caller's inline deadline instead of
-                        // rejecting every burst above the worker count. The
-                        // bounded inline channel still provides backpressure;
-                        // once the deadline expires, fail closed through the
-                        // normal Tempfail path.
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        let inline_permit =
-                            match tokio::time::timeout(remaining, inline_semaphore.acquire_owned())
-                                .await
-                            {
-                                Ok(Ok(permit)) => permit,
-                                _ => {
-                                    warn!(
-                                        session_id = %session_id,
-                                        "Inline worker queue deadline exceeded"
-                                    );
-                                    let _ = inline_req.respond_to.send(InlineVerdictResponse {
-                                        disposition: VerdictDisposition::Tempfail,
-                                        threat_level: ThreatLevel::Safe,
-                                        confidence: 0.0,
-                                        summary:
-                                            "Security analysis temporarily overloaded — retry later"
-                                                .into(),
-                                        session_id,
-                                        modules_run: 0,
-                                        modules_flagged: 0,
-                                        duration_ms: 0,
-                                    });
-                                    return;
-                                }
-                            };
-                        process_inline_request(inline_req, inline_ctx, inline_permit).await;
-                    });
+                Ok((request, permit)) => {
+                    inflight.spawn(process_inline_request(request, inline_ctx.clone(), permit));
                     continue;
                 }
                 Err(session) => session,
@@ -1341,7 +1343,8 @@ impl SecurityEngine {
             // Run the shared scan here so a non-target relay hop cannot leave
             // a permanent `content_scan_not_run` placeholder behind. The full
             // pipeline may upsert the same session later with richer context.
-            if session.protocol == Protocol::Smtp
+            if session.release_rescan.is_none()
+                && session.protocol == Protocol::Smtp
                 && matches!(
                     session.source,
                     SessionSource::Sniffer | SessionSource::Import
@@ -1448,8 +1451,9 @@ impl SecurityEngine {
             }
 
             // 2. Whitelist check (fast async)
-            if session_has_authenticated_whitelist_bypass(session.as_ref(), &whitelist_manager)
-                .await
+            if session.release_rescan.is_none()
+                && session_has_authenticated_whitelist_bypass(session.as_ref(), &whitelist_manager)
+                    .await
             {
                 debug!(
                     session_id = %session_id,
@@ -1532,17 +1536,9 @@ impl SecurityEngine {
             // 6. Spawn per-email processing task
             inflight.spawn(async move {
                 let _permit = permit; // held until task completes
-                // Full pipeline execution is shared with the MTA follow-up path.
                 // The permit remains held for the entire asynchronous analysis.
                 run_full_pipeline(orch, cfg, session, pv_ctx).await;
             });
-
-            // Reap completed tasks without blocking the receive loop
-            while let Some(result) = inflight.try_join_next() {
-                if let Err(e) = result {
-                    error!("Email processing task panicked: {}", e);
-                }
-            }
         }
 
         // Graceful shutdown: wait for all in-flight tasks
@@ -2042,7 +2038,9 @@ mod tests {
         let (dummy_tx, _dummy_rx) = oneshot::channel();
         inline_tx
             .try_send(InlineVerdictRequest {
-                session: make_session_with_headers(),
+                admission: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+                session: Arc::new(make_session_with_headers()),
+                raw_eml: Bytes::new(),
                 respond_to: dummy_tx,
                 deadline: Instant::now() + std::time::Duration::from_secs(5),
                 quarantine_threshold: ThreatLevel::Medium,
@@ -2053,7 +2051,9 @@ mod tests {
         // Second request should fail (channel full)
         let (resp_tx, _resp_rx) = oneshot::channel();
         let result = inline_tx.try_send(InlineVerdictRequest {
-            session: make_session_with_headers(),
+            admission: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            session: Arc::new(make_session_with_headers()),
+            raw_eml: Bytes::new(),
             respond_to: resp_tx,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
             quarantine_threshold: ThreatLevel::Medium,
@@ -2070,6 +2070,7 @@ mod tests {
             confidence: 0.85,
             summary: "Phishing detected".into(),
             session_id: uuid::Uuid::new_v4(),
+            verdict_id: Some(uuid::Uuid::new_v4()),
             modules_run: 15,
             modules_flagged: 3,
             duration_ms: 4500,
@@ -2081,52 +2082,81 @@ mod tests {
         assert!(matches!(deser.disposition, VerdictDisposition::Quarantine));
     }
 
-    #[test]
-    fn test_inline_pipeline_matches_full_pipeline_config() {
-        let config = PipelineConfig::default();
-        let inline = config.clone();
-        let inline_ids = inline
-            .modules
-            .iter()
-            .map(|module| module.id.as_str())
-            .collect::<Vec<_>>();
+    fn successful_delivery_inspection() -> PipelineExecutionOutcome {
+        use crate::module::{ModuleResult, Pillar};
 
-        assert!(
-            inline.modules.len() == config.modules.len(),
-            "inline and passive paths must use the same module count"
-        );
-        assert_eq!(
-            inline_ids,
-            config
-                .modules
-                .iter()
-                .map(|module| module.id.as_str())
-                .collect::<Vec<_>>(),
-            "inline and passive paths must use the exact same module ordering"
-        );
-        for must_keep in [
-            "attach_qr_scan",
-            "aitm_detect",
-            "link_content",
-            "landing_page_scan",
-            "semantic_scan",
-            "transaction_correlation",
-        ] {
-            assert!(
-                config
-                    .modules
-                    .iter()
-                    .any(|module| module.id == must_keep && module.enabled),
-                "default full pipeline contract should include enabled {must_keep}"
-            );
-            assert!(
-                inline
-                    .modules
-                    .iter()
-                    .any(|module| module.id == must_keep && module.enabled),
-                "inline pipeline must not drop enabled {must_keep}"
-            );
+        PipelineExecutionOutcome {
+            results: ["header_scan", "mime_scan", "content_scan"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        ModuleResult::safe_analyzed(id, id, Pillar::Content, "checked", 1),
+                    )
+                })
+                .collect(),
+            timed_out: false,
+            failed_modules: vec![],
+            timed_out_modules: vec![],
         }
+    }
+
+    #[test]
+    fn smtp_delivery_requires_evidence_from_configured_content_controls() {
+        let mut session = make_session_with_headers();
+        let mut outcome = successful_delivery_inspection();
+        outcome.results.clear();
+        assert!(
+            delivery_inspection_error(&session, &outcome)
+                .unwrap()
+                .contains("mime_scan")
+        );
+
+        let mut outcome = successful_delivery_inspection();
+        assert!(delivery_inspection_error(&session, &outcome).is_none());
+        outcome.results.get_mut("content_scan").unwrap().details =
+            serde_json::json!({"execution_status": "not_applicable"});
+        assert!(
+            delivery_inspection_error(&session, &outcome)
+                .unwrap()
+                .contains("content_scan")
+        );
+
+        let outcome = successful_delivery_inspection();
+        session.content.body_html = Some("<p>Routine status update</p>".into());
+        assert!(
+            delivery_inspection_error(&session, &outcome)
+                .unwrap()
+                .contains("html_scan")
+        );
+    }
+
+    #[test]
+    fn smtp_delivery_requires_header_and_link_inspection_for_message_with_a_link() {
+        let mut session = make_session_with_headers();
+        session.content.links.push(vigilyx_core::models::EmailLink {
+            url: "https://calendar.example.invalid/week".into(),
+            text: None,
+            suspicious: false,
+        });
+        let mut outcome = successful_delivery_inspection();
+        outcome.results.remove("header_scan");
+        let error = delivery_inspection_error(&session, &outcome).unwrap();
+        assert!(error.contains("link_scan"));
+        assert!(error.contains("header_scan"));
+    }
+
+    #[test]
+    fn smtp_delivery_defers_on_failed_scheduled_checks_even_if_passive_analysis_is_advisory() {
+        let session = make_session_with_headers();
+        let mut outcome = successful_delivery_inspection();
+        outcome.failed_modules.push("link_reputation".into());
+        assert!(outcome.disposition_incomplete_summary().is_none());
+        assert!(
+            delivery_inspection_error(&session, &outcome)
+                .unwrap()
+                .contains("link_reputation")
+        );
     }
 
     #[test]

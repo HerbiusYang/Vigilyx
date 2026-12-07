@@ -74,11 +74,11 @@ impl ModuleMetadata {
             | "aitm_detect"
             | "rmm_detect"
             | "prompt_injection_scan"
-            | "toad_detect"
             | "yara_scan" => Some(20),
             // Local-only semantic fallback is safe to run inline; when the AI
             // proxy is present the module is marked remote and is deferred.
             "semantic_scan" => Some(30),
+            "domain_impersonation" => Some(25),
             // Verdict is cheap and only depends on whichever inline modules
             // were selected by the filtered DAG.
             "verdict" => Some(90),

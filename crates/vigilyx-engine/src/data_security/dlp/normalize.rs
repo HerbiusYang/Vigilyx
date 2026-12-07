@@ -1,5 +1,6 @@
 //! DLP TextNormalize (Anti-Evasion Normalization)
 
+use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization;
 
 /// DLP firstofTextNormalize
@@ -12,13 +13,22 @@ use unicode_normalization::UnicodeNormalization;
 /// 5. homoglyphs: Cyrillic/Greek → Latin, ⁰¹²³ → 0123 (CWE-176)
 
 /// Performance: O(n) (Decode + charactersNormalize).
-pub(super) fn normalize_for_dlp(text: &str) -> String {
+pub(super) fn normalize_for_dlp(text: &str) -> Cow<'_, str> {
     // After1: HTML Decode (WhenpacketContains & Executeline, 数字 + 命名)
     let text = if text.contains('&') {
-        decode_html_entities(text)
+        Cow::Owned(decode_html_entities(text))
     } else {
-        text.to_string()
+        Cow::Borrowed(text)
     };
+
+    // Entity decoding precedes character folding. Every byte in this range
+    // is unchanged by the fold below, including the existing treatment of DEL.
+    if text
+        .bytes()
+        .all(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7f))
+    {
+        return text;
+    }
 
     // After2: characters +
     let mut result = String::with_capacity(text.len());
@@ -135,7 +145,7 @@ pub(super) fn normalize_for_dlp(text: &str) -> String {
             _ => result.push(ch),
         }
     }
-    result
+    Cow::Owned(result)
 }
 
 /// Decode HTML: `&#49;` (Base/Radix), `&#x31;` (6Base/Radix) And最小命名(如 `&colon;`)

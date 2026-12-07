@@ -19,8 +19,10 @@ const CLEANUP_ALERTS_SQL: &str = "DELETE FROM security_alerts WHERE created_at <
 const SESSION_RETENTION_BATCH_SIZE: i64 = 200;
 const SESSION_RETENTION_BATCH_SQL: &str = r#"
     WITH expired AS (
-        SELECT id FROM sessions WHERE started_at < $1
-        ORDER BY started_at LIMIT $2 FOR UPDATE SKIP LOCKED
+        SELECT s.id FROM sessions s WHERE s.started_at < $1
+          AND NOT EXISTS (SELECT 1 FROM quarantine q WHERE q.session_id = s.id
+              AND q.status <> 'released' AND (q.delivery_custody OR q.status IN ('releasing', 'release_uncertain')))
+        ORDER BY s.started_at LIMIT $2 FOR UPDATE OF s SKIP LOCKED
     )
     DELETE FROM sessions s USING expired e WHERE s.id = e.id
 "#;
@@ -432,24 +434,23 @@ impl VigilDb {
         let cutoff_str = cutoff.to_rfc3339();
         let mut security_deleted: u64 = 0;
 
-        // 1. module_results(verdict_id verdicts)
-        let mr = sqlx::query(
-            "DELETE FROM security_module_results WHERE verdict_id IN \
-             (SELECT id FROM security_verdicts WHERE created_at < $1)",
+        // Keep the original decision and detector evidence while delivery is
+        // outstanding. Delete both together when the verdict becomes eligible.
+        let (mr, vd): (i64, i64) = sqlx::query_as(
+            "WITH expired AS (
+                 SELECT v.id FROM security_verdicts v WHERE v.created_at < $1
+                   AND NOT EXISTS (SELECT 1 FROM quarantine q WHERE q.session_id = v.session_id
+                       AND q.status <> 'released' AND (q.delivery_custody OR q.status IN ('releasing', 'release_uncertain')))
+             ), modules AS (
+                 DELETE FROM security_module_results m USING expired e WHERE m.verdict_id = e.id RETURNING 1
+             ), verdicts AS (
+                 DELETE FROM security_verdicts v USING expired e WHERE v.id = e.id RETURNING 1
+             ) SELECT (SELECT count(*) FROM modules), (SELECT count(*) FROM verdicts)",
         )
         .bind(&cutoff_str)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        security_deleted += mr;
-
-        // 2. verdicts
-        let vd = sqlx::query("DELETE FROM security_verdicts WHERE created_at < $1")
-            .bind(&cutoff_str)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        security_deleted += vd;
+        .fetch_one(&self.pool)
+        .await?;
+        security_deleted += (mr + vd) as u64;
 
         // 3. data_security_incidents
         let dsi = sqlx::query("DELETE FROM data_security_incidents WHERE created_at < $1")
@@ -804,7 +805,12 @@ impl VigilDb {
         let mut tx = self.pool.begin().await?;
 
         let oldest_ids: Vec<(String,)> =
-            sqlx::query_as("SELECT id FROM sessions ORDER BY started_at ASC LIMIT $1")
+            sqlx::query_as(
+                "SELECT s.id FROM sessions s WHERE NOT EXISTS (
+                     SELECT 1 FROM quarantine q WHERE q.session_id = s.id
+                       AND q.status <> 'released' AND (q.delivery_custody OR q.status IN ('releasing', 'release_uncertain'))
+                 ) ORDER BY s.started_at ASC LIMIT $1 FOR UPDATE OF s SKIP LOCKED",
+            )
                 .bind(delete_count)
                 .fetch_all(&mut *tx)
                 .await?;

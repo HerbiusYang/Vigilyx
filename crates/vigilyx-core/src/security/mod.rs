@@ -238,6 +238,7 @@ pub fn classify_threat_type(categories: &[String]) -> Option<ThreatType> {
                 "envelope_spoofing",
                 "display_name_spoof",
                 "www_impersonation",
+                "domain_impersonation",
                 "domain_impersonation_brand_typosquatting",
                 "gateway_unwrapped_risky_target",
                 "double_encoded_payload",
@@ -254,7 +255,6 @@ pub fn classify_threat_type(categories: &[String]) -> Option<ThreatType> {
                 "nlp_scam",
                 "rmm",
                 "remote_management",
-                "toad",
                 "romance_scam",
                 "investment_scam",
                 "sexual_inducement",
@@ -448,6 +448,7 @@ pub fn classify_email_classification(categories: &[String]) -> EmailClassificati
                 "brand_spoof_reply_to",
                 "protected_domain_spoof",
                 "display_name_spoof",
+                "domain_impersonation",
                 "domain_impersonation_brand_typosquatting",
                 "envelope_spoofing",
             ],
@@ -480,7 +481,6 @@ pub fn classify_email_classification(categories: &[String]) -> EmailClassificati
                 "social_engineering",
                 "social_engineering_lure",
                 "nlp_scam",
-                "toad",
                 "adult_content_lure",
                 "obfuscated_domain_lure",
                 "social_trust_lure",
@@ -1912,6 +1912,7 @@ mod tests {
         }
         for category in [
             "www_impersonation",
+            "domain_impersonation",
             "domain_impersonation_brand_typosquatting",
             "gateway_unwrapped_risky_target",
             "double_encoded_payload",
@@ -2251,6 +2252,9 @@ pub struct InlineVerdictResponse {
     pub summary: String,
     /// Session ID
     pub session_id: Uuid,
+    /// ID of the verdict stored before the SMTP decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_id: Option<Uuid>,
     /// Comment retained in English.
     pub modules_run: u32,
     /// Comment retained in English.

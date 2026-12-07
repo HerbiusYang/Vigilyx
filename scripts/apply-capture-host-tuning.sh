@@ -117,11 +117,14 @@ fi
 DEFAULT_WORKERS="${SNIFFER_WORKERS:-16}"
 HOST_RMEM_MAX="${SNIFFER_HOST_RMEM_MAX:-1073741824}"
 HOST_RMEM_DEFAULT="${SNIFFER_HOST_RMEM_DEFAULT:-67108864}"
+HOST_OPTMEM_MAX="${SNIFFER_HOST_OPTMEM_MAX:-16777216}"
 HOST_NETDEV_MAX_BACKLOG="${SNIFFER_HOST_NETDEV_MAX_BACKLOG:-250000}"
-HOST_NETDEV_BUDGET="${SNIFFER_HOST_NETDEV_BUDGET:-1200}"
-HOST_NETDEV_BUDGET_USECS="${SNIFFER_HOST_NETDEV_BUDGET_USECS:-8000}"
+HOST_NETDEV_BUDGET="${SNIFFER_HOST_NETDEV_BUDGET:-2400}"
+HOST_NETDEV_BUDGET_USECS="${SNIFFER_HOST_NETDEV_BUDGET_USECS:-16000}"
 HOST_RPS_FLOW_ENTRIES="${SNIFFER_HOST_RPS_FLOW_ENTRIES:-65536}"
+HOST_RPS_MODE="${SNIFFER_HOST_RPS_MODE:-auto}"
 HOST_SET_RING_MAX="${SNIFFER_HOST_SET_RING_MAX:-true}"
+HOST_RX_USECS="${SNIFFER_HOST_RX_USECS:-25}"
 HOST_DISABLE_OFFLOADS="${SNIFFER_HOST_DISABLE_OFFLOADS:-true}"
 HOST_INSTALL_HOOK="${SNIFFER_HOST_INSTALL_HOOK:-true}"
 HOST_IRQ_REBALANCE="${SNIFFER_HOST_IRQ_REBALANCE:-true}"
@@ -293,12 +296,14 @@ PY
 pick_irq_cpus() {
     local explicit_spec="$1"
     local extra_exclude_spec="$2"
-    python3 - "$explicit_spec" "$extra_exclude_spec" <<'PY'
+    local needed_count="${3:-8}"
+    python3 - "$explicit_spec" "$extra_exclude_spec" "$needed_count" <<'PY'
 import sys
 from pathlib import Path
 
 explicit_spec = sys.argv[1].strip()
 exclude_spec = sys.argv[2].strip()
+needed_count = max(int(sys.argv[3] or "1"), 1)
 
 def expand(spec: str) -> list[int]:
     cpus: set[int] = set()
@@ -325,6 +330,20 @@ if explicit_spec:
     candidates = [cpu for cpu in expand(explicit_spec) if cpu in online_set and cpu not in excluded]
 else:
     candidates = [cpu for cpu in online if cpu not in excluded]
+    # Prefer placing all NIC RX IRQs on one NUMA node (with enough free CPUs)
+    # so packets do not bounce across NUMA interconnects.
+    node_root = Path("/sys/devices/system/node")
+    if node_root.is_dir():
+        numa_groups = []
+        for cpulist in sorted(node_root.glob("node*/cpulist")):
+            try:
+                node_cpus = [c for c in expand(cpulist.read_text().strip()) if c in online_set and c not in excluded]
+            except OSError:
+                continue
+            if len(node_cpus) >= needed_count:
+                numa_groups.append(node_cpus)
+        if numa_groups:
+            candidates = numa_groups[0]
 if not candidates:
     candidates = [cpu for cpu in online if cpu not in excluded] or online
 
@@ -358,14 +377,16 @@ if ! CAPTURE_CPU=$(pick_capture_cpu "${CAPTURE_CPU}" "${WORKER_CPU_SPEC}"); then
     CAPTURE_CPU="${WORKER_CPUS[0]}"
 fi
 
+RX_QUEUE_COUNT="$(find "/sys/class/net/${INTERFACE}/queues" -maxdepth 1 -type d -name 'rx-*' | wc -l | tr -d ' ')"
+
 # NIC IRQs must not be placed on either the libpcap reader or worker CPUs.
 # `irqbalance` can legally rewrite /proc/irq/*/smp_affinity_list after this
-# script exits, so the worker/capture CPUs are also banned in irqbalance's
-# durable configuration below.
+# script exits, so the worker/capture CPUs are banned and capture NIC IRQs are
+# pinned via `--banirq` in irqbalance's durable configuration below.
 IRQ_EXCLUDE_SPEC="${HOST_IRQ_EXCLUDE_CPUS}"
 if [ -n "${IRQ_EXCLUDE_SPEC}" ]; then IRQ_EXCLUDE_SPEC+=","; fi
 IRQ_EXCLUDE_SPEC+="${WORKER_CPU_SPEC},${CAPTURE_CPU}"
-mapfile -t IRQ_CPUS < <(pick_irq_cpus "${HOST_IRQ_CPU_LIST}" "${IRQ_EXCLUDE_SPEC}")
+mapfile -t IRQ_CPUS < <(pick_irq_cpus "${HOST_IRQ_CPU_LIST}" "${IRQ_EXCLUDE_SPEC}" "${RX_QUEUE_COUNT:-8}")
 if [ "${#IRQ_CPUS[@]}" -eq 0 ]; then
     mapfile -t IRQ_CPUS < <(expand_cpu_spec "$(cat /sys/devices/system/cpu/online)")
 fi
@@ -377,13 +398,56 @@ log "Dedicated libpcap capture CPU: ${CAPTURE_CPU}"
 log "NIC IRQ CPUs: ${IRQ_CPU_SPEC}"
 
 if is_truthy "${HOST_SET_RING_MAX}" && command -v ethtool >/dev/null 2>&1; then
-    MAX_RX="$(ethtool -g "${INTERFACE}" 2>/dev/null | awk '/Pre-set maximums:/,/Current hardware settings:/{if(/^RX:/){print $2; exit}}')"
-    MAX_TX="$(ethtool -g "${INTERFACE}" 2>/dev/null | awk '/Pre-set maximums:/,/Current hardware settings:/{if(/^TX:/){print $2; exit}}')"
-    CUR_RX="$(ethtool -g "${INTERFACE}" 2>/dev/null | awk '/Current hardware settings:/,0{if(/^RX:/){print $2; exit}}')"
-    CUR_TX="$(ethtool -g "${INTERFACE}" 2>/dev/null | awk '/Current hardware settings:/,0{if(/^TX:/){print $2; exit}}')"
-    if [ -n "${MAX_RX}" ] && [ "${CUR_RX:-}" != "${MAX_RX}" ]; then
-        run_cmd ethtool -G "${INTERFACE}" rx "${MAX_RX}" tx "${MAX_TX:-${MAX_RX}}"
-        log "NIC ring buffer: RX ${CUR_RX:-unknown} -> ${MAX_RX}, TX ${CUR_TX:-unknown} -> ${MAX_TX:-${MAX_RX}}"
+    RING_INFO="$(ethtool -g "${INTERFACE}" 2>/dev/null || true)"
+    MAX_RX="$(printf '%s\n' "${RING_INFO}" | awk '/Pre-set maximums:/,/Current hardware settings:/{if(/^RX:/){print $2; exit}}')"
+    MAX_RX_MINI="$(printf '%s\n' "${RING_INFO}" | awk '/Pre-set maximums:/,/Current hardware settings:/{if(/^RX Mini:/){print $3; exit}}')"
+    MAX_RX_JUMBO="$(printf '%s\n' "${RING_INFO}" | awk '/Pre-set maximums:/,/Current hardware settings:/{if(/^RX Jumbo:/){print $3; exit}}')"
+    MAX_TX="$(printf '%s\n' "${RING_INFO}" | awk '/Pre-set maximums:/,/Current hardware settings:/{if(/^TX:/){print $2; exit}}')"
+    CUR_RX="$(printf '%s\n' "${RING_INFO}" | awk '/Current hardware settings:/,0{if(/^RX:/){print $2; exit}}')"
+    CUR_RX_MINI="$(printf '%s\n' "${RING_INFO}" | awk '/Current hardware settings:/,0{if(/^RX Mini:/){print $3; exit}}')"
+    CUR_RX_JUMBO="$(printf '%s\n' "${RING_INFO}" | awk '/Current hardware settings:/,0{if(/^RX Jumbo:/){print $3; exit}}')"
+    CUR_TX="$(printf '%s\n' "${RING_INFO}" | awk '/Current hardware settings:/,0{if(/^TX:/){print $2; exit}}')"
+
+    RING_ARGS=()
+    [[ "${MAX_RX:-}" =~ ^[0-9]+$ ]] && [ "${CUR_RX:-}" != "${MAX_RX}" ] && RING_ARGS+=(rx "${MAX_RX}")
+    [[ "${MAX_RX_MINI:-}" =~ ^[0-9]+$ ]] && [ "${MAX_RX_MINI}" -gt 0 ] && [ "${CUR_RX_MINI:-}" != "${MAX_RX_MINI}" ] && RING_ARGS+=(rx-mini "${MAX_RX_MINI}")
+    [[ "${MAX_RX_JUMBO:-}" =~ ^[0-9]+$ ]] && [ "${MAX_RX_JUMBO}" -gt 0 ] && [ "${CUR_RX_JUMBO:-}" != "${MAX_RX_JUMBO}" ] && RING_ARGS+=(rx-jumbo "${MAX_RX_JUMBO}")
+    [[ "${MAX_TX:-}" =~ ^[0-9]+$ ]] && [ "${CUR_TX:-}" != "${MAX_TX}" ] && RING_ARGS+=(tx "${MAX_TX}")
+
+    if [ "${#RING_ARGS[@]}" -gt 0 ]; then
+        if $DRY_RUN; then
+            log "DRY-RUN: ethtool -G ${INTERFACE} ${RING_ARGS[*]}"
+        elif ethtool -G "${INTERFACE}" "${RING_ARGS[@]}" >/dev/null 2>&1; then
+            log "NIC ring buffer raised: ${RING_ARGS[*]} (was rx=${CUR_RX:-n/a} rx-mini=${CUR_RX_MINI:-n/a} rx-jumbo=${CUR_RX_JUMBO:-n/a} tx=${CUR_TX:-n/a})"
+        else
+            log "Combined ethtool -G failed (${RING_ARGS[*]}); retrying per-ring"
+            idx=0
+            while [ "${idx}" -lt "${#RING_ARGS[@]}" ]; do
+                k="${RING_ARGS[$idx]}"
+                v="${RING_ARGS[$((idx + 1))]}"
+                if ethtool -G "${INTERFACE}" "${k}" "${v}" >/dev/null 2>&1; then
+                    log "NIC ring buffer raised: ${k} -> ${v}"
+                else
+                    log "NIC ring parameter unsupported (continuing): ${k}=${v}"
+                fi
+                idx=$((idx + 2))
+            done
+        fi
+    else
+        log "NIC ring buffers already at maximum: rx=${CUR_RX:-n/a} rx-mini=${CUR_RX_MINI:-n/a} rx-jumbo=${CUR_RX_JUMBO:-n/a} tx=${CUR_TX:-n/a}"
+    fi
+fi
+
+if [[ "${HOST_RX_USECS:-}" =~ ^[0-9]+$ ]] && command -v ethtool >/dev/null 2>&1; then
+    CUR_RX_USECS="$(ethtool -c "${INTERFACE}" 2>/dev/null | awk '/^rx-usecs:/{print $2; exit}')"
+    if [ "${CUR_RX_USECS:-}" != "${HOST_RX_USECS}" ]; then
+        if $DRY_RUN; then
+            log "DRY-RUN: ethtool -C ${INTERFACE} rx-usecs ${HOST_RX_USECS}"
+        elif ethtool -C "${INTERFACE}" rx-usecs "${HOST_RX_USECS}" >/dev/null 2>&1; then
+            log "NIC interrupt coalescing tuned: rx-usecs ${CUR_RX_USECS:-unknown} -> ${HOST_RX_USECS}"
+        else
+            log "NIC rx-usecs coalescing unsupported (continuing): ${HOST_RX_USECS}"
+        fi
     fi
 fi
 
@@ -410,6 +474,7 @@ else
 # Managed by scripts/apply-capture-host-tuning.sh
 net.core.rmem_max = ${HOST_RMEM_MAX}
 net.core.rmem_default = ${HOST_RMEM_DEFAULT}
+net.core.optmem_max = ${HOST_OPTMEM_MAX}
 net.core.netdev_max_backlog = ${HOST_NETDEV_MAX_BACKLOG}
 net.core.netdev_budget = ${HOST_NETDEV_BUDGET}
 net.core.netdev_budget_usecs = ${HOST_NETDEV_BUDGET_USECS}
@@ -419,32 +484,57 @@ net.ipv4.tcp_max_syn_backlog = 4096
 EOF
     sysctl -p "${SYSCTL_CONF}" >/dev/null
 fi
-log "sysctl tuned: backlog=${HOST_NETDEV_MAX_BACKLOG} budget=${HOST_NETDEV_BUDGET}/${HOST_NETDEV_BUDGET_USECS}us rps_sock_flow_entries=${HOST_RPS_FLOW_ENTRIES}"
+log "sysctl tuned: backlog=${HOST_NETDEV_MAX_BACKLOG} budget=${HOST_NETDEV_BUDGET}/${HOST_NETDEV_BUDGET_USECS}us optmem_max=${HOST_OPTMEM_MAX} rps_sock_flow_entries=${HOST_RPS_FLOW_ENTRIES}"
 
-RX_QUEUE_COUNT="$(find "/sys/class/net/${INTERFACE}/queues" -maxdepth 1 -type d -name 'rx-*' | wc -l | tr -d ' ')"
 if [ "${RX_QUEUE_COUNT}" -gt 0 ]; then
-    RPS_CPU_SPEC="${HOST_RPS_CPU_LIST:-${WORKER_CPU_SPEC}}"
-    RPS_MASK="$(cpus_to_mask "${RPS_CPU_SPEC}")"
-    PER_QUEUE=$(( HOST_RPS_FLOW_ENTRIES / RX_QUEUE_COUNT ))
-    if [ "${PER_QUEUE}" -lt 4096 ]; then
-        PER_QUEUE=4096
-    fi
-
-    for queue_dir in "/sys/class/net/${INTERFACE}/queues"/rx-*; do
-        [ -d "${queue_dir}" ] || continue
-        if $DRY_RUN; then
-            log "DRY-RUN: echo ${RPS_MASK} > ${queue_dir}/rps_cpus"
-            log "DRY-RUN: echo ${PER_QUEUE} > ${queue_dir}/rps_flow_cnt"
-        else
-            echo "${RPS_MASK}" > "${queue_dir}/rps_cpus"
-            echo "${PER_QUEUE}" > "${queue_dir}/rps_flow_cnt"
+    # Multi-queue RSS NICs (>=4 hardware RX queues) should not enable software
+    # RPS by default: bouncing packets across NUMA nodes onto worker CPUs adds
+    # heavy IPI overhead and contends directly with sniffer worker threads.
+    if [ "${HOST_RPS_MODE}" = "off" ] || { [ "${HOST_RPS_MODE}" = "auto" ] && [ "${RX_QUEUE_COUNT}" -ge 4 ] && [ -z "${HOST_RPS_CPU_LIST}" ]; }; then
+        for queue_dir in "/sys/class/net/${INTERFACE}/queues"/rx-*; do
+            [ -d "${queue_dir}" ] || continue
+            if $DRY_RUN; then
+                log "DRY-RUN: echo 0 > ${queue_dir}/rps_cpus"
+                log "DRY-RUN: echo 0 > ${queue_dir}/rps_flow_cnt"
+            else
+                echo "0" > "${queue_dir}/rps_cpus"
+                echo "0" > "${queue_dir}/rps_flow_cnt"
+            fi
+        done
+        log "RPS disabled on multi-queue RSS NIC (queues=${RX_QUEUE_COUNT}); hardware RSS handles queue steering without worker-CPU IPI contention"
+    else
+        RPS_CPU_SPEC="${HOST_RPS_CPU_LIST:-${IRQ_CPU_SPEC}}"
+        RPS_MASK="$(cpus_to_mask "${RPS_CPU_SPEC}")"
+        PER_QUEUE=$(( HOST_RPS_FLOW_ENTRIES / RX_QUEUE_COUNT ))
+        if [ "${PER_QUEUE}" -lt 4096 ]; then
+            PER_QUEUE=4096
         fi
-    done
 
-    log "RPS/RFS configured: mask=${RPS_MASK}, per_queue=${PER_QUEUE}, queues=${RX_QUEUE_COUNT}"
+        for queue_dir in "/sys/class/net/${INTERFACE}/queues"/rx-*; do
+            [ -d "${queue_dir}" ] || continue
+            if $DRY_RUN; then
+                log "DRY-RUN: echo ${RPS_MASK} > ${queue_dir}/rps_cpus"
+                log "DRY-RUN: echo ${PER_QUEUE} > ${queue_dir}/rps_flow_cnt"
+            else
+                echo "${RPS_MASK}" > "${queue_dir}/rps_cpus"
+                echo "${PER_QUEUE}" > "${queue_dir}/rps_flow_cnt"
+            fi
+        done
+
+        log "RPS/RFS configured: mask=${RPS_MASK}, per_queue=${PER_QUEUE}, queues=${RX_QUEUE_COUNT}"
+    fi
 fi
 
 if is_truthy "${HOST_IRQ_REBALANCE}"; then
+    IRQ_ROOT="/sys/class/net/${INTERFACE}/device/msi_irqs"
+    mapfile -t IFACE_IRQS < <(
+        if [ -d "${IRQ_ROOT}" ]; then
+            find "${IRQ_ROOT}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort -n
+        else
+            awk -v iface="${INTERFACE}" '$0 ~ iface {gsub(":", "", $1); print $1}' /proc/interrupts | sort -n
+        fi
+    )
+
     IRQBALANCE_CONFIG="/etc/sysconfig/irqbalance"
     IRQBALANCE_BANNED_MASK="$(cpus_to_mask "${WORKER_CPU_SPEC},${CAPTURE_CPU}")"
     if [ -f "${IRQBALANCE_CONFIG}" ]; then
@@ -461,8 +551,47 @@ PY
 )"
         fi
     fi
+
+    BANIRQ_FLAGS=""
+    if [ "${#IFACE_IRQS[@]}" -gt 0 ]; then
+        BANIRQ_FLAGS="$(python3 - "${IRQBALANCE_CONFIG}" "${IFACE_IRQS[@]}" <<'PY'
+import re
+import shlex
+import sys
+from pathlib import Path
+
+cfg = Path(sys.argv[1])
+irqs = sys.argv[2:]
+existing = ""
+if cfg.is_file():
+    for line in cfg.read_text().splitlines():
+        m = re.match(r'^\s*IRQBALANCE_ARGS\s*=\s*(.*)$', line)
+        if m:
+            existing = m.group(1).strip()
+tokens = [t for t in shlex.split(existing) if t] if existing else []
+kept = []
+i = 0
+while i < len(tokens):
+    tok = tokens[i]
+    if tok.startswith("--banirq="):
+        if tok.split("=", 1)[1] not in irqs:
+            kept.append(tok)
+    elif tok == "--banirq" and i + 1 < len(tokens):
+        if tokens[i + 1] not in irqs:
+            kept.extend([tok, tokens[i + 1]])
+        i += 1
+    else:
+        kept.append(tok)
+    i += 1
+for irq in irqs:
+    kept.append(f"--banirq={irq}")
+print(" ".join(kept))
+PY
+)"
+    fi
+
     if $DRY_RUN; then
-        log "DRY-RUN: configure ${IRQBALANCE_CONFIG} IRQBALANCE_BANNED_CPUS=${IRQBALANCE_BANNED_MASK}"
+        log "DRY-RUN: configure ${IRQBALANCE_CONFIG} IRQBALANCE_BANNED_CPUS=${IRQBALANCE_BANNED_MASK} IRQBALANCE_ARGS=\"${BANIRQ_FLAGS}\""
     else
         mkdir -p "$(dirname "${IRQBALANCE_CONFIG}")"
         if [ -f "${IRQBALANCE_CONFIG}" ]; then
@@ -471,10 +600,17 @@ PY
             else
                 printf '\nIRQBALANCE_BANNED_CPUS=%s\n' "${IRQBALANCE_BANNED_MASK}" >> "${IRQBALANCE_CONFIG}"
             fi
+            if [ -n "${BANIRQ_FLAGS}" ]; then
+                if grep -q '^[[:space:]]*IRQBALANCE_ARGS[[:space:]]*=' "${IRQBALANCE_CONFIG}"; then
+                    sed -i "s|^[[:space:]]*IRQBALANCE_ARGS[[:space:]]*=.*|IRQBALANCE_ARGS=\"${BANIRQ_FLAGS}\"|" "${IRQBALANCE_CONFIG}"
+                else
+                    printf 'IRQBALANCE_ARGS="%s"\n' "${BANIRQ_FLAGS}" >> "${IRQBALANCE_CONFIG}"
+                fi
+            fi
         else
-            printf 'IRQBALANCE_BANNED_CPUS=%s\n' "${IRQBALANCE_BANNED_MASK}" > "${IRQBALANCE_CONFIG}"
+            printf 'IRQBALANCE_BANNED_CPUS=%s\nIRQBALANCE_ARGS="%s"\n' "${IRQBALANCE_BANNED_MASK}" "${BANIRQ_FLAGS}" > "${IRQBALANCE_CONFIG}"
         fi
-        log "irqbalance reserved worker/capture CPUs: ${IRQBALANCE_BANNED_MASK}"
+        log "irqbalance reserved worker/capture CPUs (${IRQBALANCE_BANNED_MASK}) and pinned capture IRQs (${BANIRQ_FLAGS})"
         if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet irqbalance; then
             systemctl try-restart irqbalance >/dev/null 2>&1 || true
         fi
@@ -485,18 +621,9 @@ PY
             run_cmd systemctl stop irqbalance
             log "Stopped irqbalance to preserve manual IRQ affinity"
         else
-            log "irqbalance remains active with worker/capture CPUs banned; manual NIC IRQ placement may move among IRQ CPUs"
+            log "irqbalance remains active for non-capture IRQs; capture NIC IRQs are excluded via --banirq"
         fi
     fi
-
-    IRQ_ROOT="/sys/class/net/${INTERFACE}/device/msi_irqs"
-    mapfile -t IFACE_IRQS < <(
-        if [ -d "${IRQ_ROOT}" ]; then
-            find "${IRQ_ROOT}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort -n
-        else
-            awk -v iface="${INTERFACE}" '$0 ~ iface {gsub(":", "", $1); print $1}' /proc/interrupts | sort -n
-        fi
-    )
 
     if [ "${#IFACE_IRQS[@]}" -gt 0 ]; then
         for index in "${!IFACE_IRQS[@]}"; do

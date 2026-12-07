@@ -2850,6 +2850,7 @@ version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f111c8c41e7c61a49cd34e44c7619462967221a6443b0ec299e0ac30cfb9b1"
 dependencies = [
+ "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -5445,6 +5446,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -5792,7 +5794,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vigilyx-api"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5833,7 +5835,7 @@ dependencies = [
 
 [[package]]
 name = "vigilyx-core"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -5853,7 +5855,7 @@ dependencies = [
 
 [[package]]
 name = "vigilyx-db"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5878,12 +5880,13 @@ dependencies = [
 
 [[package]]
 name = "vigilyx-engine"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "async-trait",
  "base64 0.23.1",
+ "bytes",
  "cfb",
  "chrono",
  "clap",
@@ -5937,7 +5940,7 @@ dependencies = [
 
 [[package]]
 name = "vigilyx-mta"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5948,6 +5951,7 @@ dependencies = [
  "futures",
  "lettre",
  "mail-auth",
+ "memchr",
  "rcgen",
  "redis",
  "reqwest",
@@ -5958,6 +5962,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -5969,8 +5974,9 @@ dependencies = [
 
 [[package]]
 name = "vigilyx-parser"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
+ "asn1-rs",
  "bytes",
  "encoding_rs",
  "hex",
@@ -5987,7 +5993,7 @@ dependencies = [
 
 [[package]]
 name = "vigilyx-sniffer"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6007,6 +6013,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "smallvec",
  "socket2",
  "tokio",
@@ -6020,7 +6027,7 @@ dependencies = [
 
 [[package]]
 name = "vigilyx-soar"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "chrono",
  "lettre",

@@ -135,6 +135,10 @@ pub struct Sessiondata {
     pub client_tcp_closed: bool,
     /// server TCP FIN/RST
     pub server_tcp_closed: bool,
+    /// An opening client SYN captured for this TCP connection.
+    pub(super) client_syn_seq: Option<u32>,
+    /// Recent openers retired while this four-tuple stayed in the retention map.
+    pub(super) retired_client_syns: smallvec::SmallVec<[u32; 2]>,
     /// SYN ()
     pub created_without_syn: bool,
     /// First worker that handled this session.
@@ -173,6 +177,7 @@ pub struct Sessiondata {
     /// sniffer does not reassemble mail content for these protocols, so the
     /// session carries an inspection coverage gap instead of a verdict.
     pub mail_retrieval_seen: bool,
+    pub(super) retrieval_commands: Option<Box<super::mail_retrieval::RetrievalCommands>>,
     /// `protocol_anomaly` was already folded into `session.error_reason`;
     /// guards against repeated dirty marking on the terminal paths.
     pub protocol_anomaly_marked: bool,

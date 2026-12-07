@@ -17,7 +17,6 @@ use super::{AuthError, jwt::verify_token};
 
 /// Authenticated user extracted from a verified JWT.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct AuthenticatedUser {
     pub id: String,
     /// Immutable RBAC role identifier. Authorization decisions must use this

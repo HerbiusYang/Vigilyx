@@ -41,11 +41,11 @@ MTA mode makes SMTP decisions before final delivery. On port 25, `vigilyx-mta` s
 
 - Supports ports 25 and 465 and a configured local-domain list
 - `MTA_INLINE_TIMEOUT_SECS` controls the inline verdict timeout; the compiled and Compose defaults are 8 seconds
-- `MTA_FAIL_OPEN` controls whether an engine failure returns SMTP 451 or attempts relay; outbound DLP can still quarantine or block
+- The MTA completes the configured detector graph and stores the verdict before choosing an SMTP action.
 - The current code defaults to quarantine from Medium and reject from Critical with `550 5.7.1`; these thresholds are not environment variables
-- Only fully inspected Safe/Low messages are relayed by the default policy. A completed Safe/Low verdict with incomplete coverage is quarantined; blocking module failures/timeouts or unavailable required dependencies return 451 by default, with fail-open optionally attempting relay. Outbound DLP scans for audit, but enforcement applies only to messages whose delivery plan would relay; it can alert, quarantine, or block those relay candidates.
+- Safe/Low mail with complete coverage can be relayed. A coverage gap holds the message in quarantine. A failed or timed-out required check returns `451`. Outbound DLP evaluates relay candidates and can alert, quarantine, or block.
 - Final actions also depend on the active DLP policy, engine availability, and persisted runtime configuration
-- Quarantined messages retain the raw EML and can later be released, deleted, and audited through the console or API
+- Quarantined messages retain the EML. Release through the console or API requires a fresh complete check of that EML and follows the current outbound DLP policy.
 
 ## Parsing and session reconstruction
 

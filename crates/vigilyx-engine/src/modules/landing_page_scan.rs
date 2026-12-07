@@ -216,7 +216,7 @@ fn collect_candidate_urls(ctx: &SecurityContext, signals: &LureSignals) -> Vec<S
     ranked.sort_by(|(left_score, _), (right_score, _)| right_score.cmp(left_score));
     ranked
         .into_iter()
-        .take(MAX_CANDIDATE_URLS)
+        .take(MAX_CANDIDATE_URLS + 1)
         .map(|(_, url)| url)
         .collect()
 }
@@ -419,7 +419,9 @@ impl SecurityModule for LandingPageScanModule {
     async fn analyze(&self, ctx: &SecurityContext) -> Result<ModuleResult, EngineError> {
         let start = Instant::now();
         let signals = derive_lure_signals(ctx, &self.phishing_keywords);
-        let candidates = collect_candidate_urls(ctx, &signals);
+        let mut candidates = collect_candidate_urls(ctx, &signals);
+        let limited = candidates.len() > MAX_CANDIDATE_URLS;
+        candidates.truncate(MAX_CANDIDATE_URLS);
         if candidates.is_empty() {
             return Ok(ModuleResult::not_applicable(
                 &self.meta.id,
@@ -543,6 +545,10 @@ impl SecurityModule for LandingPageScanModule {
             link_observations,
             fetch_errors,
         );
+        if limited {
+            result.details["candidate_limit_reached"] = true.into();
+            result.mark_inspection_incomplete("eligible URLs exceeded the landing-page scan limit");
+        }
         Ok(result)
     }
 }

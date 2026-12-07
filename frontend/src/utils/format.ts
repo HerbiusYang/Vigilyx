@@ -1,3 +1,4 @@
+import type { EmailSession } from '../types'
 import i18n from '../i18n'
 
 const SERVER_CLOCK_STORAGE_KEY = 'vigilyx-server-clock'
@@ -303,6 +304,20 @@ export function getRelativeTime(dateStr: string): string {
 export function isEncryptedPort(port: number): boolean {
   return [465, 993, 995].includes(port)
 }
+
+type SessionTransport = Pick<EmailSession, 'content' | 'source' | 'server_port' | 'transport_tls'>
+
+export function isOpaqueTlsCapture(session: SessionTransport): boolean {
+  return session.source !== 'mta_proxy'
+    && (session.content?.is_encrypted === true || isEncryptedPort(session.server_port))
+}
+
+export function sessionTransportTls(session: SessionTransport): boolean | undefined {
+  if (session.transport_tls != null) return session.transport_tls
+  if (session.source === 'mta_proxy') return undefined
+  return isOpaqueTlsCapture(session)
+}
+
 
 /**
  * Format ISO timestamp → "MM-DD HH:mm" (no seconds).

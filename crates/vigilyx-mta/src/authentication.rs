@@ -71,17 +71,16 @@ impl AuthenticationVerifier {
             ("Authentication-Results".to_string(), unfolded_header_value),
         );
 
-        let sanitized = strip_inbound_auth_headers(&raw_eml);
         let mut stamped = Vec::with_capacity(
-            sanitized
+            raw_eml
                 .len()
                 .saturating_add(header_value.len())
-                .saturating_add(26),
+                .saturating_add(b"Authentication-Results: \r\n".len()),
         );
         stamped.extend_from_slice(b"Authentication-Results: ");
         stamped.extend_from_slice(header_value.as_bytes());
         stamped.extend_from_slice(b"\r\n");
-        stamped.extend_from_slice(&sanitized);
+        append_without_inbound_auth_headers(&mut stamped, &raw_eml);
         stamped
     }
 
@@ -182,7 +181,7 @@ fn is_authentication_header(line: &[u8]) -> bool {
         .any(|candidate| name.trim().eq_ignore_ascii_case(candidate))
 }
 
-fn strip_inbound_auth_headers(raw: &[u8]) -> Vec<u8> {
+fn append_without_inbound_auth_headers(output: &mut Vec<u8>, raw: &[u8]) {
     let body_start = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -197,7 +196,6 @@ fn strip_inbound_auth_headers(raw: &[u8]) -> Vec<u8> {
         None => (raw, &[]),
     };
 
-    let mut output = Vec::with_capacity(raw.len());
     let mut dropping = false;
     for line in header_bytes.split_inclusive(|byte| *byte == b'\n') {
         let continuation = matches!(line.first(), Some(b' ' | b'\t'));
@@ -213,7 +211,6 @@ fn strip_inbound_auth_headers(raw: &[u8]) -> Vec<u8> {
         }
     }
     output.extend_from_slice(body_bytes);
-    output
 }
 
 #[cfg(test)]
@@ -347,7 +344,8 @@ mod tests {
     #[test]
     fn inbound_auth_headers_and_folded_lines_are_removed() {
         let raw = b"Subject: hello\r\nAuthentication-Results: attacker; spf=pass\r\n\tdkim=pass\r\nReceived-SPF: pass\r\nFrom: user@example.com\r\n\r\nbody";
-        let sanitized = strip_inbound_auth_headers(raw);
+        let mut sanitized = Vec::new();
+        append_without_inbound_auth_headers(&mut sanitized, raw);
         let text = String::from_utf8(sanitized).unwrap();
         assert!(!text.contains("Authentication-Results"));
         assert!(!text.contains("Received-SPF"));
@@ -360,11 +358,30 @@ mod tests {
     fn malformed_header_block_still_removes_inbound_auth_headers() {
         let raw =
             b"Authentication-Results: attacker; spf=pass\r\n\tdkim=pass\r\nSubject: hello\r\n";
-        let sanitized = strip_inbound_auth_headers(raw);
+        let mut sanitized = Vec::new();
+        append_without_inbound_auth_headers(&mut sanitized, raw);
         let text = String::from_utf8(sanitized).unwrap();
         assert!(!text.contains("Authentication-Results"));
         assert!(!text.contains("dkim=pass"));
         assert!(text.contains("Subject: hello"));
+    }
+
+    #[test]
+    fn stamp_preserves_signed_mime_and_existing_output_bytes() {
+        let prefix = b"Authentication-Results: relay.example; dkim=none\r\n";
+        let headers = b"Subject: office minutes\r\nAuthentication-Results: upstream.example; dkim=none\r\n\tcomment=unavailable\r\nContent-Type: multipart/signed;\r\n boundary=minutes\r\n\r\n";
+        let retained = b"Subject: office minutes\r\nContent-Type: multipart/signed;\r\n boundary=minutes\r\n\r\n";
+        let mime = b"--minutes\r\nContent-Type: text/plain\r\n\r\nAuthentication-Results: quoted in minutes\r\n--minutes--\r\n";
+        for body in [mime.as_slice(), b"".as_slice()] {
+            let raw = [headers.as_slice(), body].concat();
+            let mut stamped = Vec::with_capacity(prefix.len() + raw.len());
+            stamped.extend_from_slice(prefix);
+            append_without_inbound_auth_headers(&mut stamped, &raw);
+            assert_eq!(
+                stamped,
+                [prefix.as_slice(), retained.as_slice(), body].concat()
+            );
+        }
     }
 
     #[test]

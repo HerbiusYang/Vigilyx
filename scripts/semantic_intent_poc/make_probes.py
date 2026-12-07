@@ -11,6 +11,8 @@ never changes, so any flip is a shortcut:
   thread). A flip means the quoted chain alone reads as benign.
 * quote_strip: benign rows with a quoted chain lose it. A flip means the model
   needs the chain to call the mail benign.
+* benign_edit2: the same with BENIGN_EDITS2, written before any counterfactual
+  training and disjoint in topic from make_cda.TRAIN_EDITS, so it stays held out.
 * benign_edit: Chinese benign rows get one innocuous sentence using words that
   are malicious-skewed in the corpus (改成, 删掉, 去掉, 就说). A flip means the
   word, not the request, decided the result. The sentence goes after the first
@@ -40,6 +42,16 @@ BENIGN_EDITS = (
     "客户问起的话，就说样品周五寄出，物流单号到时再发。",
     "表格第三列的标题改成“到货日期”，便于和仓库对账。",
 )
+# Written before any counterfactual training: other places and other skewed words
+# (先挂, 别给, 改回, 拿掉, 就用, 再换), disjoint from make_cda.TRAIN_EDITS in topic.
+BENIGN_EDITS2 = (
+    "茶水间的咖啡机我让行政先挂了报修单。",
+    "那盆绿萝别给它浇太多水,上次叶子都黄了。",
+    "图书角的借阅登记改回纸质本了。",
+    "前台的旧日历我拿掉了,换了新的。",
+    "下雨的话雨伞就用门口那几把,用完放回原处。",
+    "打印机墨盒再换一个就没库存了,我已经提了采购申请。",
+)
 
 
 def pick(row_id, salt, n):
@@ -57,7 +69,7 @@ def main():
         match = QUOTE_START.search(row["text"])
         if row["label"] == 0 and match:
             chains.setdefault(row["group"], []).append(row["text"][match.start():])
-    probes = {"quote_add": [], "quote_strip": [], "benign_edit": []}
+    probes = {"quote_add": [], "quote_strip": [], "benign_edit": [], "benign_edit2": []}
     for row in rows:
         text, match = row["text"], QUOTE_START.search(row["text"])
         subject, _, body = text.partition("\n")
@@ -77,6 +89,8 @@ def main():
             first, _, rest = body.partition("\n")
             sentence = clean(BENIGN_EDITS[pick(row["id"], "edit", len(BENIGN_EDITS))], False)
             probes["benign_edit"].append(dict(row, text=subject + "\n" + first + sentence + "\n" + rest))
+            sentence2 = clean(BENIGN_EDITS2[pick(row["id"], "edit2", len(BENIGN_EDITS2))], False)
+            probes["benign_edit2"].append(dict(row, text=subject + "\n" + first + sentence2 + "\n" + rest))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for name, items in probes.items():
         with open(args.output_dir / ("probe_%s.jsonl" % name), "x", encoding="utf-8") as out:

@@ -721,8 +721,8 @@ fn extract_semantic_context_inner(
     let mut budget_limited = false;
     let mut coverage_reasons = Vec::new();
     let mut attribution_policy_complete = true;
-    let guards = context_guards(data);
-    if guards.is_none() {
+    let guard_policy = context_guards(data);
+    if guard_policy.is_none() {
         attribution_policy_complete = false;
         coverage_reasons
             .push("semantic local context guard policy is missing or malformed".to_string());
@@ -809,7 +809,6 @@ fn extract_semantic_context_inner(
     };
 
     let (spans, spans_limited) = split_bounded_spans(body);
-    let guard_policy = guards.as_ref().as_ref();
     let (lines, lines_limited) = semantic_lines(body, data, deadline);
     let paragraph_starts = paragraph_starts(&lines, source_part);
     if lines_limited {
@@ -1873,7 +1872,7 @@ fn split_action_clauses(
     } else {
         marker_occurrences(&view, "semantic_request_markers_v1", data)
     } {
-        let coordinated_negation = guard_snapshot.as_ref().as_ref().is_some_and(|policy| {
+        let coordinated_negation = guard_snapshot.is_some_and(|policy| {
             policy.negated_coordination(&view, request, request_end)
                 && negations.iter().any(|(negation, _)| {
                     *negation < request
@@ -1905,7 +1904,7 @@ fn split_action_clauses(
     // preserves two physical spans instead of assigning both verbs to the
     // fresh request. Marker exclusions still reject 申请/邀请/请教, and a
     // framed report retains ownership of its immediate complement.
-    if let Some(policy) = guard_snapshot.as_ref().as_ref() {
+    if let Some(policy) = guard_snapshot {
         for list in [
             "semantic_request_markers_v1",
             "semantic_instruction_markers_v1",
@@ -2188,8 +2187,7 @@ fn classify_span(
         return None;
     }
 
-    let guard_snapshot = context_guards(data);
-    let guards = guard_snapshot.as_ref().as_ref();
+    let guards = context_guards(data);
     let coordinated_complement =
         guards.and_then(|policy| policy.coordinated_complement(&normalized));
     let mut request_marker = first_marker(&normalized, "semantic_request_markers_v1", data);
@@ -2706,7 +2704,7 @@ fn unframed_request_after_report(
         return false;
     };
     let guards = context_guards(data);
-    if guards.as_ref().as_ref().is_some_and(|policy| {
+    if guards.is_some_and(|policy| {
         text.get(report_start..report_end)
             .is_some_and(|marker| policy.is_explicit_report_predicate(marker))
     }) {
@@ -2797,10 +2795,7 @@ fn has_subject_prefix(text: &str, list: &'static str, data: &CompiledSemanticDat
         .any(|marker| {
             text.starts_with(marker)
                 && semantic_phrase_at(text, marker, 0)
-                && guards
-                    .as_ref()
-                    .as_ref()
-                    .is_none_or(|policy| policy.marker_allowed(text, marker, 0))
+                && guards.is_none_or(|policy| policy.marker_allowed(text, marker, 0))
         })
 }
 
@@ -3484,7 +3479,10 @@ fn all_markers(text: &str, list_name: &'static str, data: &CompiledSemanticData)
     let list = data.markers(list_name);
     let allow_plural = list_name == "semantic_object_markers_v1";
     let guards = context_guards(data);
-    let found = matching_marker_entries(&text, &list, allow_plural, guards.as_ref().as_ref());
+    let found = matching_marker_entries(&text, list, allow_plural, guards);
+    if found.is_empty() {
+        return Vec::new();
+    }
     let mut markers = list
         .longest_first
         .iter()
@@ -3503,8 +3501,12 @@ fn matching_marker_entries(
     allow_plural: bool,
     guards: Option<&ContextGuards>,
 ) -> Vec<bool> {
+    let occurrences = list.occurrences(text, allow_plural);
+    if occurrences.is_empty() {
+        return Vec::new();
+    }
     let mut found = vec![false; list.entries.len()];
-    for (index, start, _, plural) in list.occurrences(text, allow_plural) {
+    for (index, start, _, plural) in occurrences {
         if found[index] {
             continue;
         }
@@ -3532,7 +3534,10 @@ fn first_marker(
     let list = data.markers(list_name);
     let allow_plural = list_name == "semantic_object_markers_v1";
     let guards = context_guards(data);
-    let found = matching_marker_entries(&text, &list, allow_plural, guards.as_ref().as_ref());
+    let found = matching_marker_entries(&text, list, allow_plural, guards);
+    if found.is_empty() {
+        return None;
+    }
     list.longest_first
         .iter()
         .find(|index| found[**index])
@@ -3558,8 +3563,7 @@ fn marker_occurrences_where(
 ) -> Vec<(usize, usize)> {
     let list = data.markers(list_name);
     let allow_plural = list_name == "semantic_object_markers_v1";
-    let guard_snapshot = context_guards(data);
-    let guards = guard_snapshot.as_ref().as_ref();
+    let guards = context_guards(data);
     let mut occurrences = Vec::new();
     for (index, start, end, plural) in list.occurrences(text, allow_plural) {
         let marker = &list.entries[index];
@@ -3618,9 +3622,7 @@ mod tests {
                         .longest_first
                         .iter()
                         .map(|index| &list.entries[*index])
-                        .filter(|marker| {
-                            marker_matches(&text, marker, plural, guards.as_ref().as_ref())
-                        })
+                        .filter(|marker| marker_matches(&text, marker, plural, guards))
                         .map(|marker| marker.normalized.clone())
                         .collect::<Vec<_>>();
                     expected.dedup();
@@ -3632,7 +3634,7 @@ mod tests {
                         for form in forms.filter(|form| !form.is_empty()) {
                             for (start, _) in text.match_indices(form) {
                                 if semantic_phrase_at(&text, form, start)
-                                    && guards.as_ref().as_ref().is_none_or(|policy| {
+                                    && guards.is_none_or(|policy| {
                                         policy.marker_allowed(&text, form, start)
                                     })
                                 {
@@ -5528,7 +5530,7 @@ mod tests {
         let body = "必须于明天18:00前登陆的要求已经取消。";
         let data = compiled_semantic_data();
         let snapshot = context_guards(&data);
-        let policy = snapshot.as_ref().as_ref().expect("context guards");
+        let policy = snapshot.expect("context guards");
         let view = normalize_text(body);
         let positions = marker_occurrences(&view, "semantic_action_markers_v1", &data);
         assert!(policy.describes_nominalized_action_state(&view, &positions));

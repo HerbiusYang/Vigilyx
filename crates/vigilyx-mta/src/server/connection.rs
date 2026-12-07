@@ -7,12 +7,14 @@
 
 use core::fmt::NumBuffer;
 use std::io::{self, ErrorKind};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use chrono::Utc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use vigilyx_core::models::{EmailSession, Protocol, SessionSource, SessionStatus};
@@ -28,7 +30,7 @@ const MAX_DATA_LINE_LEN: usize = 16 * 1024;
 
 /// SEC: Maximum total session lifetime (CWE-400).
 /// Prevents NOOP-keepalive attacks from holding connection slots indefinitely.
-const MAX_SESSION_SECS: u64 = 600; // 10 minutes
+pub(super) const MAX_SESSION_SECS: u64 = 600; // 10 minutes
 
 /// SEC: Maximum total time for a single DATA transaction (CWE-400).
 /// Prevents slow-data attacks where one tiny line per ~300s holds the DATA phase open.
@@ -41,6 +43,41 @@ const MAX_BDAT_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 /// bounded increments. Charging each DATA line exactly is safe but turns a
 /// large message into repeated reallocations and full-buffer copies.
 const MESSAGE_MEMORY_RESERVATION_CHUNK: usize = 16 * 1024;
+
+// The wire buffer is reserved independently. Charge additional workspace
+// before MIME expansion, authentication header stamping, and inspection. The
+// parser has separate attachment and decompression limits.
+const MESSAGE_WORKSPACE_BYTES_PER_WIRE_BYTE: usize = 5;
+const MESSAGE_WORKSPACE_FIXED_BYTES: usize = 32 * 1024;
+const MAX_MIME_PARSE_WORKERS: usize = 4;
+const MIME_PARSE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+static MIME_PARSE_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_MIME_PARSE_WORKERS)));
+
+pub(crate) fn max_message_size_for_memory_budget(budget: usize) -> usize {
+    budget.saturating_sub(MESSAGE_WORKSPACE_FIXED_BYTES)
+        / (1 + MESSAGE_WORKSPACE_BYTES_PER_WIRE_BYTE)
+}
+
+#[derive(Debug)]
+pub struct ReceivedMessage {
+    pub(crate) data: Vec<u8>,
+    pub(crate) permits: Vec<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for ReceivedMessage {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl std::ops::Deref for ReceivedMessage {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
 
 /// SMTP
 pub struct SmtpConnection {
@@ -63,6 +100,7 @@ pub struct SmtpConnection {
     /// Shared byte-budget permits corresponding to `data_buffer` capacity.
     /// Each permit covers one amortized capacity reservation chunk.
     message_memory_permits: Vec<OwnedSemaphorePermit>,
+    mime_parse_slots: Arc<Semaphore>,
 
     config: Arc<MtaConfig>,
     /// TLS
@@ -100,7 +138,9 @@ enum SmtpState {
 /// SMTP
 pub enum HandleResult {
     /// : EmailSession,
-    Email(Box<EmailSession>, Vec<u8>),
+    Email(Box<EmailSession>, ReceivedMessage),
+    /// The shared message workspace is currently full.
+    MemoryTempfail,
     /// Message could not be parsed safely enough for inline inspection.
     SecurityTempfail(String),
     /// QUIT
@@ -138,6 +178,7 @@ impl SmtpConnection {
             helo_domain: None,
             data_buffer: Vec::new(),
             message_memory_permits: Vec::new(),
+            mime_parse_slots: Arc::clone(&MIME_PARSE_SLOTS),
             config,
             tls_active,
             session_started: Instant::now(),
@@ -148,17 +189,33 @@ impl SmtpConnection {
         }
     }
 
-    /// SEC: cumulative time-budget check shared by the outer command loop and
-    /// the BDAT inner read loop (F-2). Returns the SMTP reply bytes to send
-    /// when the session lifetime or the DATA/BDAT transaction budget has been
-    /// exhausted, `None` while both budgets still have headroom.
+    pub(super) fn with_session_deadline(mut self, deadline: Instant) -> Self {
+        self.session_started = deadline - Duration::from_secs(MAX_SESSION_SECS);
+        self
+    }
+
+    pub(super) fn session_deadline(&self) -> Instant {
+        self.session_started + Duration::from_secs(MAX_SESSION_SECS)
+    }
+
+    fn data_deadline(&self) -> Option<Instant> {
+        self.data_phase_started
+            .map(|start| start + Duration::from_secs(MAX_DATA_TRANSACTION_SECS))
+    }
+
+    fn read_deadline(&self, idle: Duration) -> Instant {
+        let deadline = (Instant::now() + idle).min(self.session_deadline());
+        self.data_deadline()
+            .map_or(deadline, |data| deadline.min(data))
+    }
+
+    /// Mark the reason for exceeding an overall connection or DATA deadline.
     fn transaction_budget_reply(&self) -> Option<&'static [u8]> {
-        if self.session_started.elapsed() > Duration::from_secs(MAX_SESSION_SECS) {
+        let now = Instant::now();
+        if now >= self.session_deadline() {
             return Some(b"421 4.4.2 Session lifetime exceeded\r\n");
         }
-        if let Some(data_start) = self.data_phase_started
-            && data_start.elapsed() > Duration::from_secs(MAX_DATA_TRANSACTION_SECS)
-        {
+        if self.data_deadline().is_some_and(|deadline| now >= deadline) {
             return Some(b"451 4.4.2 DATA transaction timeout\r\n");
         }
         None
@@ -229,7 +286,14 @@ impl SmtpConnection {
             None => return false,
         };
 
-        if self.data_buffer.try_reserve_exact(reserved_bytes).is_err() {
+        // Vec::try_reserve_exact counts from len, while the charge counts
+        // capacity growth. Include existing spare capacity in the request.
+        let spare = self.data_buffer.capacity() - self.data_buffer.len();
+        if self
+            .data_buffer
+            .try_reserve_exact(spare + reserved_bytes)
+            .is_err()
+        {
             drop(permit);
             return false;
         }
@@ -316,33 +380,78 @@ impl SmtpConnection {
             .any(|existing| self.is_local_recipient(existing) != new_is_local)
     }
 
-    fn complete_message(&mut self, raw_email: Vec<u8>, event: &'static str) -> HandleResult {
-        let session = match self.build_email_session(&raw_email) {
-            Ok(session) => session,
-            Err(reason) => {
-                warn!(
-                    client_ip = %self.client_ip,
-                    data_size = raw_email.len(),
-                    "MIME parse failed in inline MTA path: {reason}"
-                );
-                self.reset_transaction();
-                return HandleResult::SecurityTempfail(reason);
-            }
+    async fn complete_message(&mut self, raw_email: Vec<u8>, event: &'static str) -> HandleResult {
+        let workspace_bytes = raw_email
+            .len()
+            .saturating_mul(MESSAGE_WORKSPACE_BYTES_PER_WIRE_BYTE)
+            .saturating_add(MESSAGE_WORKSPACE_FIXED_BYTES);
+        let workspace = u32::try_from(workspace_bytes).ok().and_then(|bytes| {
+            Arc::clone(&self.config.message_memory_budget)
+                .try_acquire_many_owned(bytes)
+                .ok()
+        });
+        let Some(workspace) = workspace else {
+            self.reset_transaction();
+            return HandleResult::MemoryTempfail;
         };
-        let from_domain = session
-            .mail_from
-            .as_deref()
-            .and_then(|a| a.rsplit('@').next())
-            .unwrap_or("<>");
-        tracing::info!(
-            client_ip = %self.client_ip,
-            from_domain = %from_domain,
-            rcpt_count = session.rcpt_to.len(),
-            data_size = raw_email.len(),
-            "{event}"
-        );
+        let mut permits = std::mem::take(&mut self.message_memory_permits);
+        permits.push(workspace);
+        let received = ReceivedMessage {
+            data: raw_email,
+            permits,
+        };
+        let session = self.new_email_session(received.len());
+        let client_ip = self.client_ip.clone();
+        let has_envelope = matches!(self.state, SmtpState::Data | SmtpState::BdatData);
         self.reset_transaction();
-        HandleResult::Email(Box::new(session), raw_email)
+
+        let deadline = self.session_deadline();
+        let admission_deadline = deadline.min(Instant::now() + MIME_PARSE_ADMISSION_TIMEOUT);
+        let slot = match tokio::time::timeout_at(
+            admission_deadline,
+            Arc::clone(&self.mime_parse_slots).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(slot)) => slot,
+            _ => return HandleResult::MemoryTempfail,
+        };
+        let parse_task = tokio::task::spawn_blocking(move || {
+            // These permits travel with the actual worker, even if the SMTP
+            // connection times out before the parser finishes.
+            let _slot = slot;
+            let session = match Self::parse_email_session(session, &received, has_envelope) {
+                Ok(session) => session,
+                Err(reason) => {
+                    warn!(
+                        %client_ip,
+                        data_size = received.len(),
+                        "MIME parse failed in inline MTA path: {reason}"
+                    );
+                    return HandleResult::SecurityTempfail(reason);
+                }
+            };
+            let from_domain = session
+                .mail_from
+                .as_deref()
+                .and_then(|a| a.rsplit('@').next())
+                .unwrap_or("<>");
+            tracing::info!(
+                %client_ip,
+                %from_domain,
+                rcpt_count = session.rcpt_to.len(),
+                data_size = received.len(),
+                "{event}"
+            );
+            HandleResult::Email(Box::new(session), received)
+        });
+        match tokio::time::timeout_at(deadline, parse_task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                HandleResult::SecurityTempfail(format!("MIME parser unavailable: {error}"))
+            }
+            Err(_) => HandleResult::SecurityTempfail("MIME parser deadline expired".into()),
+        }
     }
 
     /// SMTP (-> ->)
@@ -352,7 +461,22 @@ impl SmtpConnection {
     where
         S: AsyncBufRead + tokio::io::AsyncWrite + Unpin,
     {
+        self.handle_until_shutdown(stream, skip_banner, &CancellationToken::new())
+            .await
+    }
+
+    pub(super) async fn handle_until_shutdown<S>(
+        &mut self,
+        stream: &mut S,
+        skip_banner: bool,
+        shutdown: &CancellationToken,
+    ) -> Vec<HandleResult>
+    where
+        S: AsyncBufRead + tokio::io::AsyncWrite + Unpin,
+    {
         let mut results = Vec::new();
+        let mut rejected_data_reply: Option<&[u8]> = None;
+        let mut line_buffer = Vec::new();
 
         // SMTP banner (skip on TLS-upgraded connections to avoid double greeting)
         if !skip_banner {
@@ -368,26 +492,9 @@ impl SmtpConnection {
         }
 
         loop {
-            // SEC: enforce total session lifetime to prevent NOOP-keepalive attacks (CWE-400)
-            if self.session_started.elapsed() > Duration::from_secs(MAX_SESSION_SECS) {
-                warn!(client_ip = %self.client_ip, elapsed_secs = MAX_SESSION_SECS, "Session lifetime exceeded");
-                let _ = stream
-                    .write_all(b"421 4.4.2 Session lifetime exceeded\r\n")
-                    .await;
+            if let Some(reply) = self.transaction_budget_reply() {
+                let _ = stream.write_all(reply).await;
                 let _ = stream.flush().await;
-                break;
-            }
-
-            // SEC: enforce total DATA/BDAT transaction timeout to prevent slow-data attacks
-            if let Some(data_start) = self.data_phase_started
-                && data_start.elapsed() > Duration::from_secs(MAX_DATA_TRANSACTION_SECS)
-            {
-                warn!(client_ip = %self.client_ip, elapsed_secs = MAX_DATA_TRANSACTION_SECS, "DATA/BDAT transaction timeout");
-                let _ = stream
-                    .write_all(b"451 4.4.2 DATA transaction timeout\r\n")
-                    .await;
-                let _ = stream.flush().await;
-                self.reset_transaction();
                 break;
             }
 
@@ -416,7 +523,11 @@ impl SmtpConnection {
                         break;
                     }
 
-                    let read_result = tokio::time::timeout(bdat_timeout, stream.fill_buf()).await;
+                    let read_result = tokio::time::timeout_at(
+                        self.read_deadline(bdat_timeout),
+                        stream.fill_buf(),
+                    )
+                    .await;
                     match read_result {
                         Ok(Ok([])) => {
                             warn!(client_ip = %self.client_ip, "Client disconnected during BDAT chunk");
@@ -451,7 +562,10 @@ impl SmtpConnection {
                         }
                         Err(_) => {
                             warn!(client_ip = %self.client_ip, "Client timeout during BDAT chunk");
-                            let _ = stream.write_all(b"421 4.4.2 BDAT timeout\r\n").await;
+                            let reply = self
+                                .transaction_budget_reply()
+                                .unwrap_or(b"421 4.4.2 BDAT timeout\r\n");
+                            let _ = stream.write_all(reply).await;
                             let _ = stream.flush().await;
                             chunk_error = true;
                             break;
@@ -487,11 +601,16 @@ impl SmtpConnection {
                     break;
                 }
 
+                if let Some(reply) = self.transaction_budget_reply() {
+                    let _ = stream.write_all(reply).await;
+                    let _ = stream.flush().await;
+                    break;
+                }
                 self.bdat_remaining = 0;
 
                 if self.bdat_is_last {
                     let raw_email = std::mem::take(&mut self.data_buffer);
-                    results.push(self.complete_message(raw_email, "BDAT LAST complete"));
+                    results.push(self.complete_message(raw_email, "BDAT LAST complete").await);
                     return results;
                 } else {
                     // Non-last chunk: acknowledge and wait for next BDAT command
@@ -515,8 +634,26 @@ impl SmtpConnection {
             } else {
                 Duration::from_secs(60)
             };
-            let read_result =
-                tokio::time::timeout(idle_timeout, read_smtp_line(stream, line_limit)).await;
+            // Finish the current envelope, including a partial DATA or BDAT. At
+            // the next transaction boundary, close before accepting another MAIL.
+            let idle = matches!(self.state, SmtpState::Connected | SmtpState::Ready);
+            let read = tokio::time::timeout_at(
+                self.read_deadline(idle_timeout),
+                read_smtp_line(stream, &mut line_buffer, line_limit),
+            );
+            let read_result = if idle {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        let _ = stream.write_all(b"421 4.3.2 Server shutting down\r\n").await;
+                        let _ = stream.flush().await;
+                        break;
+                    }
+                    result = read => result,
+                }
+            } else {
+                read.await
+            };
 
             let line_buf = match read_result {
                 Ok(Ok(None)) => {
@@ -549,38 +686,53 @@ impl SmtpConnection {
                     break;
                 }
                 Err(_) => {
-                    warn!(client_ip = %self.client_ip, "Client timeout (300s)");
-                    let _ = stream.write_all(b"421 4.4.2 Connection timeout\r\n").await;
+                    warn!(client_ip = %self.client_ip, "Client read deadline expired");
+                    let reply = self
+                        .transaction_budget_reply()
+                        .unwrap_or(b"421 4.4.2 Connection timeout\r\n");
+                    let _ = stream.write_all(reply).await;
+                    let _ = stream.flush().await;
                     break;
                 }
             };
 
-            // DATA,
+            if let Some(reply) = self.transaction_budget_reply() {
+                let _ = stream.write_all(reply).await;
+                let _ = stream.flush().await;
+                break;
+            }
+
             if self.state == SmtpState::Data {
-                match self.append_data_line(&line_buf) {
-                    DataLineResult::Continue => {}
+                if let Some(reply) = rejected_data_reply {
+                    if line_buf == b".\r\n" {
+                        let _ = stream.write_all(reply).await;
+                        let _ = stream.flush().await;
+                        rejected_data_reply = None;
+                        self.reset_transaction();
+                    }
+                    continue;
+                }
+
+                rejected_data_reply = match self.append_data_line(line_buf) {
+                    DataLineResult::Continue => continue,
                     DataLineResult::Complete(raw_email) => {
-                        results.push(self.complete_message(raw_email, "DATA complete"));
+                        results.push(self.complete_message(raw_email, "DATA complete").await);
                         return results;
                     }
-                    DataLineResult::TooLarge => {
-                        let _ = stream.write_all(b"552 5.3.4 Message too large\r\n").await;
-                        let _ = stream.flush().await;
-                        self.reset_transaction();
-                    }
+                    DataLineResult::TooLarge => Some(b"552 5.3.4 Message too large\r\n"),
                     DataLineResult::MemoryExhausted => {
                         warn!(client_ip = %self.client_ip, "DATA rejected: shared message memory budget exhausted");
-                        let _ = stream
-                            .write_all(b"452 4.3.1 Insufficient system storage\r\n")
-                            .await;
-                        let _ = stream.flush().await;
-                        self.reset_transaction();
+                        Some(b"452 4.3.1 Insufficient system storage\r\n")
                     }
-                }
+                };
+                // Preserve the DATA state and deadline until the terminator.
+                // The remaining lines are discarded without retaining bytes.
+                self.data_buffer = Vec::new();
+                self.message_memory_permits.clear();
                 continue;
             }
 
-            let cmd = trim_line_end(&line_buf);
+            let cmd = trim_line_end(line_buf);
             if cmd.is_empty() {
                 continue;
             }
@@ -612,6 +764,13 @@ impl SmtpConnection {
                         break;
                     }
                     let _ = stream.flush().await;
+                    if code >= 400 && smtp_command_keyword(&upper, "BDAT") {
+                        // A rejected BDAT command may already be followed by
+                        // frame bytes. Close instead of attempting to interpret
+                        // unread bytes as another SMTP command.
+                        results.push(HandleResult::Closed);
+                        break;
+                    }
                 }
                 CmdResponse::Reply(_, _) => {
                     // code == 0: BDAT sentinel, no reply to send now
@@ -643,6 +802,7 @@ impl SmtpConnection {
             }
         }
 
+        self.reset_transaction();
         results
     }
 
@@ -729,8 +889,8 @@ impl SmtpConnection {
                             "5.7.0 Must issue a STARTTLS command first".into(),
                         );
                     }
-                    let addr = match extract_envelope_address(original, true) {
-                        Ok(addr) => addr,
+                    let (addr, parameters) = match parse_envelope_path(original, true) {
+                        Ok(path) => path,
                         Err(_) => {
                             return CmdResponse::Reply(
                                 501,
@@ -738,12 +898,21 @@ impl SmtpConnection {
                             );
                         }
                     };
-                    let from_domain = addr
-                        .as_deref()
-                        .and_then(|a| a.rsplit('@').next())
-                        .unwrap_or("<>");
+                    match declared_message_size(parameters) {
+                        Ok(Some(size)) if size > self.config.max_message_size as u128 => {
+                            return CmdResponse::Reply(
+                                552,
+                                "5.3.4 Message size exceeds fixed limit".into(),
+                            );
+                        }
+                        Err(()) => {
+                            return CmdResponse::Reply(501, "5.5.4 Invalid SIZE parameter".into());
+                        }
+                        _ => {}
+                    }
+                    let from_domain = addr.and_then(|a| a.rsplit('@').next()).unwrap_or("<>");
                     tracing::info!(from_domain = %from_domain, "MAIL FROM accepted");
-                    self.mail_from = addr;
+                    self.mail_from = addr.map(str::to_owned);
                     self.state = SmtpState::MailFrom;
                     return CmdResponse::Reply(250, "2.1.0 OK".into());
                 }
@@ -752,12 +921,18 @@ impl SmtpConnection {
                     if self.state == SmtpState::Ready {
                         return CmdResponse::Reply(503, "5.5.1 Need MAIL command first".into());
                     }
+                    if self.data_phase_started.is_some() {
+                        return CmdResponse::Reply(
+                            503,
+                            "5.5.1 BDAT transaction in progress".into(),
+                        );
+                    }
                     if self.rcpt_to.len() >= self.config.max_recipients {
                         return CmdResponse::Reply(452, "4.5.3 Too many recipients".into());
                     }
-                    let addr = match extract_envelope_address(original, false) {
-                        Ok(Some(addr)) => addr,
-                        Ok(None) | Err(_) => {
+                    let addr = match parse_envelope_path(original, false) {
+                        Ok((Some(addr), _)) => addr.to_owned(),
+                        Ok((None, _)) | Err(_) => {
                             return CmdResponse::Reply(
                                 501,
                                 "5.1.3 Bad recipient address syntax".into(),
@@ -787,6 +962,12 @@ impl SmtpConnection {
                 if smtp_command_no_args(upper, "DATA") {
                     if self.rcpt_to.is_empty() {
                         return CmdResponse::Reply(503, "5.5.1 Need RCPT command first".into());
+                    }
+                    if self.data_phase_started.is_some() {
+                        return CmdResponse::Reply(
+                            503,
+                            "5.5.1 BDAT transaction in progress".into(),
+                        );
                     }
                     self.state = SmtpState::Data;
                     self.data_phase_started = Some(Instant::now());
@@ -845,8 +1026,7 @@ impl SmtpConnection {
         }
     }
 
-    /// EmailSession
-    fn build_email_session(&self, raw_email: &[u8]) -> Result<EmailSession, String> {
+    fn new_email_session(&self, raw_size: usize) -> EmailSession {
         let mut session = EmailSession::new(
             Protocol::Smtp,
             self.client_ip.clone(),
@@ -856,14 +1036,31 @@ impl SmtpConnection {
         );
 
         session.source = SessionSource::MtaProxy;
+        session.transport_tls = Some(self.tls_active);
         session.smtp_helo = self.helo_domain.clone();
         session.status = SessionStatus::Completed;
         session.ended_at = Some(Utc::now());
         session.mail_from = self.mail_from.clone();
         session.rcpt_to = self.rcpt_to.clone();
-        session.total_bytes = raw_email.len();
+        session.total_bytes = raw_size;
         session.email_count = 1;
+        session
+    }
 
+    #[cfg(test)]
+    fn build_email_session(&self, raw_email: &[u8]) -> Result<EmailSession, String> {
+        Self::parse_email_session(
+            self.new_email_session(raw_email.len()),
+            raw_email,
+            matches!(self.state, SmtpState::Data | SmtpState::BdatData),
+        )
+    }
+
+    fn parse_email_session(
+        mut session: EmailSession,
+        raw_email: &[u8],
+        has_envelope: bool,
+    ) -> Result<EmailSession, String> {
         // MIME
         let parser = MimeParser::new();
         session.content = parser
@@ -875,6 +1072,8 @@ impl SmtpConnection {
             session.error_reason = Some("inspection:mime_content_incomplete".to_string());
         }
 
+        // The wire envelope is authoritative, including the valid null reverse
+        // path. Header fallback is only for raw messages without a transaction.
         // headers subject message_id
         // Mirror the sniffer path (smtp_process.rs): RFC 2047 encoded-words
         // must be decoded so keyword detectors see the same text the MUA
@@ -889,7 +1088,7 @@ impl SmtpConnection {
                         session.subject = Some(trimmed.to_string());
                     }
                 }
-                "from" if session.mail_from.is_none() => {
+                "from" if !has_envelope && session.mail_from.is_none() => {
                     let decoded = decode_rfc2047(value);
                     let addr = if let Some(start) = decoded.rfind('<') {
                         decoded[start + 1..]
@@ -903,7 +1102,7 @@ impl SmtpConnection {
                         session.mail_from = Some(addr);
                     }
                 }
-                "to" if session.rcpt_to.is_empty() => {
+                "to" if !has_envelope && session.rcpt_to.is_empty() => {
                     let decoded = decode_rfc2047(value);
                     for part in decoded.split(',') {
                         let part = part.trim();
@@ -1009,13 +1208,18 @@ fn format_smtp_size_line(max_message_size: usize) -> String {
     line
 }
 
-async fn read_smtp_line<R>(reader: &mut R, max_len: usize) -> io::Result<Option<Vec<u8>>>
+/// Return one validated wire line using the caller's scratch space. An SMTP
+/// DATA transaction may contain hundreds of thousands of short MIME lines.
+async fn read_smtp_line<'a, R>(
+    reader: &mut R,
+    line: &'a mut Vec<u8>,
+    max_len: usize,
+) -> io::Result<Option<&'a [u8]>>
 where
     R: AsyncBufRead + Unpin,
 {
-    let mut line = Vec::with_capacity(max_len.min(4096));
-
-    'outer: loop {
+    line.clear();
+    loop {
         let buf = reader.fill_buf().await?;
         if buf.is_empty() {
             if line.is_empty() {
@@ -1027,66 +1231,42 @@ where
             ));
         }
 
-        if line.last() == Some(&b'\r') {
-            if buf[0] == b'\n' {
-                if line.len() + 1 > max_len {
-                    return Err(io::Error::new(ErrorKind::InvalidData, "SMTP line too long"));
-                }
-                line.push(b'\n');
-                reader.consume(1);
-                return Ok(Some(line));
+        let invalid_ending =
+            || io::Error::new(ErrorKind::InvalidInput, "SMTP line must end with CRLF");
+        let (take, complete) = if line.last() == Some(&b'\r') {
+            if buf[0] != b'\n' {
+                return Err(invalid_ending());
             }
-
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "SMTP line must end with CRLF",
-            ));
-        }
-
-        for (idx, byte) in buf.iter().enumerate() {
-            match byte {
-                b'\n' => {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "SMTP line must end with CRLF",
-                    ));
-                }
-                b'\r' if idx + 1 < buf.len() => {
-                    if buf[idx + 1] != b'\n' {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidInput,
-                            "SMTP line must end with CRLF",
-                        ));
+            (1, true)
+        } else {
+            match memchr::memchr2(b'\r', b'\n', buf) {
+                Some(i) if buf[i] == b'\n' => return Err(invalid_ending()),
+                Some(i) if i + 1 < buf.len() => {
+                    if buf[i + 1] != b'\n' {
+                        return Err(invalid_ending());
                     }
-
-                    let take = idx + 2;
-                    if line.len() + take > max_len {
-                        return Err(io::Error::new(ErrorKind::InvalidData, "SMTP line too long"));
-                    }
-                    line.extend_from_slice(&buf[..take]);
-                    reader.consume(take);
-                    return Ok(Some(line));
+                    (i + 2, true)
                 }
-                b'\r' => {
-                    if line.len() + buf.len() > max_len {
-                        return Err(io::Error::new(ErrorKind::InvalidData, "SMTP line too long"));
-                    }
-                    let take = buf.len();
-                    line.extend_from_slice(&buf[..take]);
-                    reader.consume(take);
-                    continue 'outer;
-                }
-                _ => {}
+                // A trailing CR is validated against the next buffer.
+                _ => (buf.len(), false),
             }
-        }
+        };
 
-        if line.len() + buf.len() > max_len {
+        if take > max_len - line.len() {
             return Err(io::Error::new(ErrorKind::InvalidData, "SMTP line too long"));
         }
-
-        let take = buf.len();
+        let required = line.len() + take;
+        if required > line.capacity() {
+            // A fragmented long line can otherwise double a previous, uneven
+            // allocation beyond the wire limit and retain it for later lines.
+            let capacity = required.next_power_of_two().min(max_len);
+            line.reserve_exact(capacity - line.len());
+        }
         line.extend_from_slice(&buf[..take]);
         reader.consume(take);
+        if complete {
+            return Ok(Some(line));
+        }
     }
 }
 
@@ -1124,54 +1304,44 @@ fn smtp_path_command(upper: &str, keyword: &str) -> bool {
 /// Parse BDAT command arguments: "BDAT <size>" or "BDAT <size> LAST".
 /// Returns (chunk_size, is_last) on success.
 fn parse_bdat_args(upper: &str) -> Result<(usize, bool), &'static str> {
-    let args = upper.strip_prefix("BDAT").ok_or("not a BDAT command")?;
-    let args = args.trim();
-    if args.is_empty() {
-        return Err("missing chunk size");
+    let mut args = upper.split_ascii_whitespace();
+    if args.next() != Some("BDAT") {
+        return Err("not a BDAT command");
     }
-
-    let (size_str, is_last) = if let Some(rest) = args.strip_suffix("LAST") {
-        let rest = rest.trim_end();
-        if rest.is_empty() {
-            return Err("missing chunk size");
-        }
-        (rest, true)
-    } else {
-        (args, false)
-    };
-
-    let size_str = size_str.trim();
-    if size_str.is_empty() || !size_str.bytes().all(|byte| byte.is_ascii_digit()) {
+    let size_str = args.next().ok_or("missing chunk size")?;
+    if !size_str.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("invalid chunk size");
     }
-
     let size: usize = size_str.parse().map_err(|_| "invalid chunk size")?;
-
-    if size == 0 && !is_last {
-        return Err("chunk size must be positive");
-    }
-
+    let is_last = match args.next() {
+        None => false,
+        Some("LAST") if args.next().is_none() => true,
+        _ => return Err("invalid BDAT arguments"),
+    };
     Ok((size, is_last))
 }
 
-fn extract_envelope_address(cmd: &str, allow_empty: bool) -> Result<Option<String>, &'static str> {
+fn parse_envelope_path(cmd: &str, allow_empty: bool) -> Result<(Option<&str>, &str), &'static str> {
     let (_, rest) = cmd.split_once(':').ok_or("missing colon")?;
     let rest = rest.trim();
-    let addr = if let Some(stripped) = rest.strip_prefix('<') {
+    let (addr, parameters) = if let Some(stripped) = rest.strip_prefix('<') {
         let (addr, suffix) = stripped
             .split_once('>')
             .ok_or("missing closing angle bracket")?;
         if !suffix.is_empty() && !suffix.chars().next().is_some_and(char::is_whitespace) {
             return Err("invalid address parameters");
         }
-        addr.trim()
+        (addr.trim(), suffix.trim_start())
     } else {
-        rest.split_whitespace().next().ok_or("missing address")?
+        if rest.is_empty() {
+            return Err("missing address");
+        }
+        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
     };
 
     if addr.is_empty() {
         return if allow_empty {
-            Ok(None)
+            Ok((None, parameters))
         } else {
             Err("empty address")
         };
@@ -1181,7 +1351,26 @@ fn extract_envelope_address(cmd: &str, allow_empty: bool) -> Result<Option<Strin
         return Err("invalid address");
     }
 
-    Ok(Some(addr.to_string()))
+    Ok((Some(addr), parameters))
+}
+
+// RFC 1870 permits up to 20 decimal digits, including values larger than u64.
+fn declared_message_size(parameters: &str) -> Result<Option<u128>, ()> {
+    let mut size = None;
+    for parameter in parameters.split_ascii_whitespace() {
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        if name.eq_ignore_ascii_case("SIZE") {
+            if size.is_some()
+                || value.is_empty()
+                || value.len() > 20
+                || !value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(());
+            }
+            size = Some(value.parse().map_err(|_| ())?);
+        }
+    }
+    Ok(size)
 }
 
 #[cfg(test)]
@@ -1191,44 +1380,44 @@ mod tests {
     #[test]
     fn test_extract_address_with_brackets() {
         assert_eq!(
-            extract_envelope_address("MAIL FROM:<user@example.com>", true),
-            Ok(Some("user@example.com".into()))
+            parse_envelope_path("MAIL FROM:<user@example.com>", true),
+            Ok((Some("user@example.com"), ""))
         );
     }
 
     #[test]
     fn test_extract_address_without_brackets() {
         assert_eq!(
-            extract_envelope_address("MAIL FROM: user@example.com", true),
-            Ok(Some("user@example.com".into()))
+            parse_envelope_path("MAIL FROM: user@example.com", true),
+            Ok((Some("user@example.com"), ""))
         );
     }
 
     #[test]
     fn test_extract_address_with_params() {
         assert_eq!(
-            extract_envelope_address("MAIL FROM:<user@example.com> SIZE=1024", true),
-            Ok(Some("user@example.com".into()))
+            parse_envelope_path("MAIL FROM:<user@example.com> SIZE=1024", true),
+            Ok((Some("user@example.com"), "SIZE=1024"))
         );
     }
 
     #[test]
     fn test_extract_address_empty_mail_from() {
-        assert_eq!(extract_envelope_address("MAIL FROM:<>", true), Ok(None));
+        assert_eq!(parse_envelope_path("MAIL FROM:<>", true), Ok((None, "")));
     }
 
     #[test]
     fn test_extract_rcpt_to() {
         assert_eq!(
-            extract_envelope_address("RCPT TO:<admin@corp.com>", false),
-            Ok(Some("admin@corp.com".into()))
+            parse_envelope_path("RCPT TO:<admin@corp.com>", false),
+            Ok((Some("admin@corp.com"), ""))
         );
     }
 
     #[test]
     fn test_extract_invalid_sender_domain_rejected() {
         assert!(
-            extract_envelope_address("MAIL FROM:<user@bad_domain>", true).is_err(),
+            parse_envelope_path("MAIL FROM:<user@bad_domain>", true).is_err(),
             "Underscore domain should be rejected"
         );
     }
@@ -1236,7 +1425,7 @@ mod tests {
     #[test]
     fn test_extract_invalid_sender_local_part_rejected() {
         assert!(
-            extract_envelope_address("MAIL FROM:<a..b@example.com>", true).is_err(),
+            parse_envelope_path("MAIL FROM:<a..b@example.com>", true).is_err(),
             "Invalid local-part should be rejected"
         );
     }
@@ -1244,7 +1433,7 @@ mod tests {
     #[test]
     fn test_extract_address_rejects_garbage_after_brackets() {
         assert!(
-            extract_envelope_address("MAIL FROM:<user@example.com>X", true).is_err(),
+            parse_envelope_path("MAIL FROM:<user@example.com>X", true).is_err(),
             "Address parameters must be separated from the mailbox"
         );
     }
@@ -1299,6 +1488,47 @@ mod tests {
     }
 
     #[test]
+    fn declared_size_checked_before_starting_mail_transaction() {
+        let config = test_config_with_max_message_size(1024);
+        let budget = Arc::clone(&config.message_memory_budget);
+        let initial = budget.available_permits();
+        let mut conn = SmtpConnection::new(
+            "127.0.0.1".into(),
+            10000,
+            "127.0.0.1".into(),
+            25,
+            config,
+            false,
+        );
+        assert!(cmd(&mut conn, "EHLO example.test").contains("250-SIZE 1024"));
+        for (sender, expected) in [
+            ("<> SIZE=1025", 552),
+            (
+                "user@example.com BODY=8BITMIME size=99999999999999999999",
+                552,
+            ),
+            ("<> SIZE", 501),
+            ("<> SIZE=", 501),
+            ("<> SIZE=+32", 501),
+            ("<> SIZE=1 SiZe=2", 501),
+            ("<> SIZE=000000000000000000000", 501),
+        ] {
+            let reply = cmd(&mut conn, &format!("MAIL FROM:{sender}"));
+            assert!(
+                reply.starts_with(&expected.to_string()),
+                "{sender}: {reply}"
+            );
+            assert_eq!(conn.state, SmtpState::Ready);
+            assert!(conn.mail_from.is_none());
+            assert_eq!(budget.available_permits(), initial);
+        }
+        for parameter in ["SIZE=0", "SIZE=1023", "sIzE=0001024", "BODY=8BITMIME"] {
+            assert!(cmd(&mut conn, &format!("MAIL FROM:<> {parameter}")).starts_with("250"));
+            assert!(cmd(&mut conn, "RSET").starts_with("250"));
+        }
+    }
+
+    #[test]
     fn shared_message_memory_budget_is_released_after_transaction_reset() {
         let config = Arc::new(MtaConfig {
             message_memory_budget: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -1318,6 +1548,129 @@ mod tests {
         conn.reset_transaction();
         assert_eq!(conn.data_buffer.capacity(), 0);
         assert!(conn.append_message_bytes(b"5678"));
+    }
+
+    #[test]
+    fn exact_receive_reservation_accounts_for_spare_capacity() {
+        let capacity = MESSAGE_MEMORY_RESERVATION_CHUNK + 1;
+        let budget = Arc::new(tokio::sync::Semaphore::new(capacity));
+        let config = Arc::new(MtaConfig {
+            message_memory_budget: Arc::clone(&budget),
+            ..(*test_config()).clone()
+        });
+        let mut connection = SmtpConnection::new(
+            "127.0.0.1".into(),
+            9999,
+            "127.0.0.1".into(),
+            25,
+            config,
+            false,
+        );
+
+        assert!(connection.append_message_bytes(b"a"));
+        assert!(connection.append_message_bytes(&vec![b'b'; capacity - 1]));
+        assert_eq!(connection.data_buffer.capacity(), capacity);
+        assert_eq!(budget.available_permits(), 0);
+        assert!(!connection.append_message_bytes(b"c"));
+    }
+
+    #[tokio::test]
+    async fn completed_mail_keeps_receive_and_workspace_permits_until_last_owner() {
+        let config = test_config();
+        let budget = Arc::clone(&config.message_memory_budget);
+        let initial = budget.available_permits();
+        let mut connection = SmtpConnection::new(
+            "127.0.0.1".into(),
+            9999,
+            "127.0.0.1".into(),
+            25,
+            config,
+            false,
+        );
+        connection.state = SmtpState::Data;
+        assert!(connection.append_message_bytes(b"Subject: Local test\r\n\r\nHello\r\n"));
+        let raw = std::mem::take(&mut connection.data_buffer);
+        let raw_capacity = raw.capacity();
+        let raw_size = raw.len();
+        let HandleResult::Email(session, received) =
+            connection.complete_message(raw, "DATA complete").await
+        else {
+            panic!("complete email should retain its workspace");
+        };
+        assert_eq!(connection.state, SmtpState::Ready);
+        assert_eq!(
+            initial - budget.available_permits(),
+            raw_capacity
+                + MESSAGE_WORKSPACE_FIXED_BYTES
+                + MESSAGE_WORKSPACE_BYTES_PER_WIRE_BYTE * raw_size
+        );
+
+        let raw = bytes::Bytes::from_owner(received);
+        let worker = raw.clone();
+        drop(session);
+        drop(raw);
+        assert!(budget.available_permits() < initial);
+        drop(worker);
+        assert_eq!(budget.available_permits(), initial);
+    }
+
+    #[tokio::test]
+    async fn completed_mail_without_processing_workspace_defers_and_releases_receive_capacity() {
+        let initial = MESSAGE_MEMORY_RESERVATION_CHUNK;
+        let budget = Arc::new(tokio::sync::Semaphore::new(initial));
+        let config = Arc::new(MtaConfig {
+            message_memory_budget: Arc::clone(&budget),
+            ..(*test_config()).clone()
+        });
+        let mut connection = SmtpConnection::new(
+            "127.0.0.1".into(),
+            9999,
+            "127.0.0.1".into(),
+            25,
+            config,
+            false,
+        );
+        connection.state = SmtpState::Data;
+        assert!(connection.append_message_bytes(b"Subject: Local test\r\n\r\nHello\r\n"));
+        let raw = std::mem::take(&mut connection.data_buffer);
+        assert!(matches!(
+            connection.complete_message(raw, "DATA complete").await,
+            HandleResult::MemoryTempfail
+        ));
+        assert_eq!(connection.state, SmtpState::Ready);
+        assert_eq!(budget.available_permits(), initial);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn occupied_mime_parser_defers_mail_and_releases_workspace_at_admission_deadline() {
+        let config = test_config();
+        let budget = Arc::clone(&config.message_memory_budget);
+        let initial = budget.available_permits();
+        let mut connection = SmtpConnection::new(
+            "127.0.0.1".into(),
+            9999,
+            "127.0.0.1".into(),
+            25,
+            config,
+            false,
+        );
+        connection.mime_parse_slots = Arc::new(Semaphore::new(1));
+        let occupied = Arc::clone(&connection.mime_parse_slots)
+            .acquire_owned()
+            .await
+            .unwrap();
+        connection.state = SmtpState::Data;
+        assert!(connection.append_message_bytes(b"Subject: Local test\r\n\r\nHello\r\n"));
+        let raw = std::mem::take(&mut connection.data_buffer);
+        let start = Instant::now();
+
+        assert!(matches!(
+            connection.complete_message(raw, "DATA complete").await,
+            HandleResult::MemoryTempfail
+        ));
+        assert_eq!(start.elapsed(), MIME_PARSE_ADMISSION_TIMEOUT);
+        assert_eq!(budget.available_permits(), initial);
+        drop(occupied);
     }
 
     #[test]
@@ -2131,7 +2484,9 @@ mod tests {
         conn.rcpt_to = vec!["admin@corp.com".into()];
 
         let raw = b"From: test@example.com\r\nTo: admin@corp.com\r\nSubject: Bad MIME\r\nContent-Type: multipart/mixed\r\n\r\nbody";
-        let result = conn.complete_message(raw.to_vec(), "malformed MIME test");
+        let result = conn
+            .complete_message(raw.to_vec(), "malformed MIME test")
+            .await;
 
         assert!(
             matches!(result, HandleResult::SecurityTempfail(_)),
@@ -2250,7 +2605,8 @@ mod tests {
         });
         let mut reader = tokio::io::BufReader::new(reader);
 
-        let line = read_smtp_line(&mut reader, MAX_COMMAND_LEN)
+        let mut buf = Vec::new();
+        let line = read_smtp_line(&mut reader, &mut buf, MAX_COMMAND_LEN)
             .await
             .expect("split CRLF should be readable")
             .expect("line should be present");
@@ -2271,12 +2627,80 @@ mod tests {
         });
         let mut reader = tokio::io::BufReader::new(reader);
 
-        let err = read_smtp_line(&mut reader, MAX_COMMAND_LEN)
+        let mut buf = Vec::new();
+        let err = read_smtp_line(&mut reader, &mut buf, MAX_COMMAND_LEN)
             .await
             .expect_err("CR not followed by LF must be rejected");
 
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         writer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn smtp_line_reuses_scratch_across_short_lines_and_honors_each_limit() {
+        let mut reader = &b"November report\r\n\r\n.\r\nBudget\r\n"[..];
+        let mut scratch = Vec::new();
+        for expected in [&b"November report\r\n"[..], &b"\r\n"[..], &b".\r\n"[..]] {
+            let line = read_smtp_line(&mut reader, &mut scratch, expected.len())
+                .await
+                .unwrap();
+            assert_eq!(line, Some(expected));
+        }
+        let error = read_smtp_line(&mut reader, &mut scratch, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn fragmented_maximum_data_line_keeps_scratch_within_the_line_limit() {
+        let mut message = vec![b'x'; MAX_DATA_LINE_LEN - 2];
+        message.extend_from_slice(b"\r\n.\r\n");
+        let mut reader =
+            tokio::io::BufReader::with_capacity(MAX_DATA_LINE_LEN / 2 + 1, &message[..]);
+        let mut scratch = Vec::new();
+        let line = read_smtp_line(&mut reader, &mut scratch, MAX_DATA_LINE_LEN)
+            .await
+            .unwrap();
+        assert_eq!(line, Some(&message[..MAX_DATA_LINE_LEN]));
+        assert!(scratch.capacity() <= MAX_DATA_LINE_LEN);
+        let allocation = scratch.as_ptr();
+        let line = read_smtp_line(&mut reader, &mut scratch, MAX_DATA_LINE_LEN)
+            .await
+            .unwrap();
+        assert_eq!(line, Some(&b".\r\n"[..]));
+        assert_eq!(scratch.as_ptr(), allocation);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_smtp_read_ends_at_earliest_cumulative_deadline() {
+        for state in [SmtpState::Ready, SmtpState::Data, SmtpState::BdatData] {
+            let (mut client, stream) = tokio::io::duplex(1024);
+            let mut stream = tokio::io::BufStream::new(stream);
+            let mut connection = SmtpConnection::new(
+                "127.0.0.1".into(),
+                9999,
+                "127.0.0.1".into(),
+                25,
+                test_config(),
+                false,
+            );
+            connection.state = state;
+            let now = Instant::now();
+            let expected = if state == SmtpState::Ready {
+                connection.session_started = now - Duration::from_secs(MAX_SESSION_SECS - 1);
+                "421 4.4.2 Session lifetime exceeded"
+            } else {
+                connection.data_phase_started =
+                    Some(now - Duration::from_secs(MAX_DATA_TRANSACTION_SECS - 1));
+                connection.bdat_remaining = 100;
+                "451 4.4.2 DATA transaction timeout"
+            };
+
+            assert!(connection.handle(&mut stream, true).await.is_empty());
+            assert_eq!(now.elapsed(), Duration::from_secs(1));
+            assert!(read_available(&mut client).await.contains(expected));
+        }
     }
 
     #[tokio::test]
@@ -2571,8 +2995,8 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_bdat_args_zero_non_last_rejected() {
-        assert!(parse_bdat_args("BDAT 0").is_err());
+    fn test_parse_bdat_args_zero_non_last() {
+        assert_eq!(parse_bdat_args("BDAT 0"), Ok((0, false)));
     }
 
     #[test]
@@ -2587,6 +3011,7 @@ mod tests {
         assert!(parse_bdat_args("BDAT -1").is_err());
         assert!(parse_bdat_args("BDAT +1").is_err());
         assert!(parse_bdat_args("BDAT 1.0").is_err());
+        assert!(parse_bdat_args("BDAT 0LAST").is_err());
         assert!(parse_bdat_args("BDAT 1 LAST EXTRA").is_err());
     }
 
@@ -2758,6 +3183,47 @@ mod tests {
         assert_eq!(conn.bdat_remaining, 0);
         assert!(!conn.bdat_is_last);
         assert_eq!(conn.data_buffer, b"123456");
+    }
+
+    #[tokio::test]
+    async fn data_and_bdat_keep_null_reverse_path_with_a_visible_from_header() {
+        use tokio::io::AsyncWriteExt;
+
+        let raw = b"From: Mail Delivery Subsystem <mailer-daemon@example.com>\r\nTo: visible@test.com\r\nSubject: Delivery status\r\n\r\nDelivery failed.\r\n";
+        for bdat in [false, true] {
+            let mut input =
+                b"EHLO client.test\r\nMAIL FROM:<>\r\nRCPT TO:<actual@test.com>\r\n".to_vec();
+            if bdat {
+                input.extend_from_slice(format!("BDAT {} LAST\r\n", raw.len()).as_bytes());
+                input.extend_from_slice(raw);
+            } else {
+                input.extend_from_slice(b"DATA\r\n");
+                input.extend_from_slice(raw);
+                input.extend_from_slice(b".\r\n");
+            }
+
+            let (mut client_stream, server_stream) = tokio::io::duplex(8192);
+            client_stream.write_all(&input).await.unwrap();
+            let mut server_stream = tokio::io::BufStream::new(server_stream);
+            let mut connection = SmtpConnection::new(
+                "127.0.0.1".into(),
+                12345,
+                "127.0.0.1".into(),
+                25,
+                test_config(),
+                false,
+            );
+            let results = connection.handle(&mut server_stream, false).await;
+            let Some(HandleResult::Email(session, received)) = results.into_iter().next() else {
+                panic!("Expected one complete SMTP transaction");
+            };
+            assert!(session.mail_from.is_none());
+            assert_eq!(session.rcpt_to, ["actual@test.com"]);
+            assert_eq!(received.as_ref(), raw);
+            assert!(session.content.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("From") && value.contains("mailer-daemon@example.com")
+            }));
+        }
     }
 
     #[tokio::test]
@@ -3233,7 +3699,7 @@ mod tests {
         };
 
         assert_eq!(session.subject, Some("Dot Stuff".into()));
-        let raw_text = String::from_utf8(raw).expect("test raw email should be utf-8");
+        let raw_text = std::str::from_utf8(&raw).expect("test raw email should be utf-8");
         assert!(raw_text.contains("\r\n.leading dot\r\n"));
         assert!(raw_text.contains("\r\n..two leading dots\r\n"));
         assert!(!raw_text.contains("\r\n..leading dot\r\n"));
@@ -3255,7 +3721,7 @@ mod tests {
         input.extend_from_slice(b"Subject: Oversize\r\n\r\n");
         let oversized_line = [b'A'; 256];
         input.extend_from_slice(&oversized_line);
-        input.extend_from_slice(b"\r\n");
+        input.extend_from_slice(b"\r\nThis is another line of the oversized message.\r\n.\r\n");
         input.extend_from_slice(b"MAIL FROM:<fresh@test.com>\r\n");
         input.extend_from_slice(b"RCPT TO:<rcpt@test.com>\r\n");
         input.extend_from_slice(b"DATA\r\n");
@@ -3291,15 +3757,56 @@ mod tests {
             session.message_id,
             Some("<fresh-after-oversize@test.com>".into())
         );
-        let raw_text = String::from_utf8(raw).expect("test raw email should be utf-8");
+        let raw_text = std::str::from_utf8(&raw).expect("test raw email should be utf-8");
         assert!(raw_text.contains("Subject: Fresh After Oversize"));
         assert!(!raw_text.contains("Subject: Oversize"));
 
         let replies = read_available(&mut client_stream).await;
-        assert!(
-            replies.contains("552 5.3.4 Message too large\r\n"),
-            "oversized DATA should be rejected before fresh transaction: {replies}"
+        assert_eq!(
+            replies.matches("552 5.3.4 Message too large\r\n").count(),
+            1
         );
+        assert!(
+            !replies.contains("502"),
+            "remaining DATA lines must not receive command replies: {replies}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_bdat_size_closes_without_processing_a_later_command() {
+        use tokio::io::AsyncWriteExt;
+
+        let first = b"Subject: Test\r\n\r\n";
+        let second = b"A continuation that would exceed the advertised message size.\r\n";
+        let mut input = format!(
+            "EHLO client.test\r\nMAIL FROM:<sender@test.com>\r\nRCPT TO:<rcpt@test.com>\r\nBDAT {}\r\n",
+            first.len()
+        ).into_bytes();
+        input.extend_from_slice(first);
+        input.extend_from_slice(format!("BDAT {} LAST\r\n", second.len()).as_bytes());
+        input.extend_from_slice(second);
+        input.extend_from_slice(b"NOOP\r\n");
+
+        let (mut client_stream, server_stream) = tokio::io::duplex(4096);
+        client_stream.write_all(&input).await.unwrap();
+        let mut server_stream = tokio::io::BufStream::new(server_stream);
+        let mut connection = SmtpConnection::new(
+            "127.0.0.1".into(),
+            9999,
+            "127.0.0.1".into(),
+            25,
+            test_config_with_max_message_size(40),
+            false,
+        );
+        let results = connection.handle(&mut server_stream, false).await;
+        assert!(matches!(results.as_slice(), [HandleResult::Closed]));
+        assert!(connection.data_buffer.is_empty());
+        let replies = read_available(&mut client_stream).await;
+        assert!(
+            replies.ends_with("552 5.3.4 Message too large\r\n"),
+            "{replies}"
+        );
+        assert!(!replies.contains("250 2.0.0 OK\r\n"));
     }
 
     #[tokio::test]
@@ -3412,6 +3919,7 @@ mod tests {
                 HandleResult::Closed => "Closed",
                 HandleResult::Error(_) => "Error",
                 HandleResult::SecurityTempfail(_) => "SecurityTempfail",
+                HandleResult::MemoryTempfail => "MemoryTempfail",
                 HandleResult::StartTls => "StartTls",
             })
             .collect();
@@ -3544,6 +4052,7 @@ mod tests {
                 HandleResult::Closed => "Closed",
                 HandleResult::Error(_) => "Error",
                 HandleResult::SecurityTempfail(_) => "SecurityTempfail",
+                HandleResult::MemoryTempfail => "MemoryTempfail",
                 HandleResult::StartTls => "StartTls",
             })
             .collect();
@@ -3593,8 +4102,11 @@ mod tests {
         input.extend_from_slice(b"EHLO client.test\r\n");
         input.extend_from_slice(b"MAIL FROM:<sender@test.com>\r\n");
         input.extend_from_slice(b"RCPT TO:<rcpt@test.com>\r\n");
+        input.extend_from_slice(b"BDAT 0\r\n");
+        input.extend_from_slice(b"RCPT TO:<late@test.com>\r\n");
         input.extend_from_slice(format!("BDAT {chunk1_len}\r\n").as_bytes());
         input.extend_from_slice(chunk1);
+        input.extend_from_slice(b"BDAT 0\r\n");
         input.extend_from_slice(b"BDAT 0 LAST\r\n");
 
         let (mut client_stream, server_stream) = tokio::io::duplex(8192);
@@ -3621,7 +4133,7 @@ mod tests {
 
         assert_eq!(session.subject, Some("Zero Last".into()));
         assert_eq!(session.message_id, Some("<bdat-zero@test.com>".into()));
-        assert_eq!(raw, chunk1);
+        assert_eq!(raw.as_ref(), chunk1);
         assert_eq!(conn.state, SmtpState::Ready);
         assert_eq!(conn.bdat_remaining, 0);
         assert!(!conn.bdat_is_last);
@@ -3629,10 +4141,11 @@ mod tests {
         assert!(conn.data_phase_started.is_none());
 
         let replies = read_available(&mut client_stream).await;
-        assert!(
-            replies.contains("250 2.0.0 BDAT chunk accepted\r\n"),
-            "Non-final BDAT chunk should be acknowledged before the empty LAST chunk"
+        assert_eq!(
+            replies.matches("250 2.0.0 BDAT chunk accepted\r\n").count(),
+            3
         );
+        assert!(replies.contains("503 5.5.1 BDAT transaction in progress\r\n"));
         assert!(
             !replies.contains("250 2.0.0 BDAT chunk accepted, message complete\r\n"),
             "Final delivery acknowledgement must still be deferred to the verdict path"
@@ -3770,7 +4283,7 @@ mod tests {
 
         assert_eq!(session.subject, Some("Fresh".into()));
         assert_eq!(session.message_id, Some("<fresh@test.com>".into()));
-        let raw_text = String::from_utf8(raw).expect("raw email should be utf-8 in test");
+        let raw_text = std::str::from_utf8(&raw).expect("raw email should be utf-8 in test");
         assert!(raw_text.contains("Subject: Fresh"));
         assert!(!raw_text.contains("Subject: Partial"));
 
@@ -4076,6 +4589,38 @@ mod tests {
         assert!(
             r.contains("250"),
             "explicit opt-out must allow plaintext: {r}"
+        );
+    }
+    #[tokio::test]
+    async fn drain_closes_before_a_buffered_new_transaction() {
+        let (mut client, stream) = tokio::io::duplex(1024);
+        let mut server = tokio::io::BufStream::new(stream);
+        let mut conn = SmtpConnection::new(
+            "127.0.0.1".into(),
+            9999,
+            "127.0.0.1".into(),
+            25,
+            test_config(),
+            false,
+        );
+        cmd(&mut conn, "EHLO office.test");
+        client
+            .write_all(b"MAIL FROM:<sender@test.com>\r\n")
+            .await
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        assert!(
+            conn.handle_until_shutdown(&mut server, true, &shutdown)
+                .await
+                .is_empty()
+        );
+        assert!(conn.mail_from.is_none());
+        drop(server);
+        assert_eq!(
+            read_available(&mut client).await,
+            "421 4.3.2 Server shutting down\r\n"
         );
     }
 }

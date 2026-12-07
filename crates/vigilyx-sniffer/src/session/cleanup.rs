@@ -101,8 +101,10 @@ impl ShardedSessionManager {
         } else {
             "no_concurrency_or_capture_signal"
         };
-        let incomplete_or_failed =
-            restored_with_gaps + mime_parse_failed + unrestored_total + close_salvage_partial;
+        // Close-salvage diagnostics overlap the restore counters. A missing
+        // optional Subject or a message with only attachments can trigger one
+        // even when all bytes were captured.
+        let incomplete_or_failed = restored_with_gaps + mime_parse_failed + unrestored_total;
         let incomplete_pct = if total_observed == 0 {
             0.0
         } else {

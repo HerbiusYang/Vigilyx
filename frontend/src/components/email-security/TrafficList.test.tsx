@@ -162,6 +162,21 @@ describe('TrafficList independent rows and totals', () => {
     vi.restoreAllMocks()
   })
 
+  it('links proxy mail on the TLS port and keeps mirrored ciphertext restricted', async () => {
+    const items = (['mta_proxy', 'sniffer'] as const).map(source =>
+      createEmailSession({ id: source, source, server_port: 465, transport_tls: true }))
+    mockedApiFetch.mockImplementation(async input => privacyResponse(input)
+      ?? (String(input).includes('/count?') ? response({ total: 2 }) : response({
+        items, total: 0, total_pages: 0, page: 1, limit: 10, has_more: false, total_is_exact: false,
+      })))
+    renderList()
+    await waitFor(() => {
+      expect(document.querySelector('a[href^="/emails/mta_proxy"]')).toBeInTheDocument()
+    })
+    expect(document.querySelector('a[href^="/emails/sniffer"]')).not.toBeInTheDocument()
+    expect(screen.getAllByText('TLS').length).toBeGreaterThanOrEqual(2)
+  })
+
   it('renders rows while the count is pending, then adds exact pagination without fetching rows again', async () => {
     const count = deferred<Response>()
     mockedApiFetch.mockImplementation(async input => privacyResponse(input)

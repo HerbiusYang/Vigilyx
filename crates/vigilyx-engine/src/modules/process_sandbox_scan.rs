@@ -106,13 +106,13 @@ impl SecurityModule for ProcessSandboxScanModule {
 
     fn should_run(&self, ctx: &SecurityContext) -> bool {
         enabled()
-            && !collect_candidates(ctx).is_empty()
+            && !collect_candidates(ctx).0.is_empty()
             && (self.sandbox.is_some() || self.unavailable_reason.is_some())
     }
 
     async fn analyze(&self, ctx: &SecurityContext) -> Result<ModuleResult, EngineError> {
         let started = Instant::now();
-        let candidates = collect_candidates(ctx);
+        let (candidates, limited) = collect_candidates(ctx);
         if !enabled() || candidates.is_empty() {
             return Ok(ModuleResult::not_applicable(
                 &self.meta.id,
@@ -148,7 +148,7 @@ impl SecurityModule for ProcessSandboxScanModule {
         let has_partial_response = responses
             .iter()
             .any(|(_, _, response)| response_is_partial(response));
-        let scan_incomplete = !failures.is_empty() || has_partial_response;
+        let scan_incomplete = limited || !failures.is_empty() || has_partial_response;
         let mut result = ModuleResult::not_applicable(
             &self.meta.id,
             &self.meta.name,
@@ -159,6 +159,8 @@ impl SecurityModule for ProcessSandboxScanModule {
         result.details = details(&candidates, &responses, &failures, profile);
         result.evidence = failure_evidence(&failures);
         if scan_incomplete {
+            result.details["scan_status"] = "partial".into();
+            result.details["candidate_limit_reached"] = limited.into();
             result.threat_level = ThreatLevel::Low;
             result.confidence = 0.10;
             result.categories.push("scan_incomplete".to_string());

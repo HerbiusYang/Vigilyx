@@ -192,10 +192,10 @@ const landingCopy: Record<"en" | "zh", LandingCopy> = {
           label: "MTA deployment",
           title: "Inline SMTP proxy that enforces before delivery",
           body:
-            "Vigilyx relays SMTP through an embedded engine. Policy can relay, quarantine, reject, or return a temporary failure. The default inline timeout is 8 seconds; fail-open is optional and outbound DLP still applies to relay candidates.",
+            "Vigilyx relays SMTP through an embedded engine. Policy can relay, quarantine, reject, or return a temporary failure. The default inspection deadline is 8 seconds. Required checks must complete before forwarding, and relay candidates are subject to outbound DLP.",
           points: [
             "Enforcing — mail actually does not reach users until Vigilyx decides",
-            "Accept / quarantine / reject, with fail-open safety valve",
+            "Accept / quarantine / reject / retry",
             "Best fit when the mail path can be reshaped and real blocking is required",
           ],
           className: "mode-card--inline",
@@ -560,10 +560,10 @@ const landingCopy: Record<"en" | "zh", LandingCopy> = {
           label: "MTA 代理部署",
           title: "作为 Inline SMTP 代理在投递前做决策",
           body:
-            "Vigilyx 通过内嵌引擎检查 SMTP 中继邮件，按策略转发、隔离、拒收或返回临时失败。默认 inline 超时为 8 秒，可配置 fail-open；待中继邮件仍受出站 DLP 约束。",
+            "Vigilyx 通过内嵌引擎检查 SMTP 中继邮件，按策略转发、隔离、拒收或返回临时失败。默认检查时限为 8 秒。必检项完成后才可转发，待中继邮件受出站 DLP 约束。",
           points: [
             "真正的拦截——邮件在 Vigilyx 决策之前不会到达用户",
-            "支持 accept / quarantine / reject，并配 fail-open 作为安全阀",
+            "支持接收、隔离、拒收和暂缓投递",
             "适合可以改造邮件路径、且需要真正阻断的场景",
           ],
           className: "mode-card--inline",

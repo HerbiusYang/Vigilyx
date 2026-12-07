@@ -51,8 +51,6 @@ export default function DataSecurity() {
   }, [navigate, basePath, isPortal])
 
   const { enabled: privacyMode, loading: privacyLoading, error: privacyError } = usePrivacyPolicy()
-  // Portal mode enforces privacy protection regardless of the global policy.
-  const effectivePrivacy = isPortal ? true : privacyMode
 
   const [stats, setStats] = useState<DataSecurityStats | null>(null)
   const [engineStatus, setEngineStatus] = useState<DataSecurityEngineStatus | null>(null)
@@ -155,25 +153,27 @@ export default function DataSecurity() {
               ))}
             </div>
 
-            {!isPortal && <div
+            {!isPortal && <button
+              type="button"
               className={`ds3-privacy-toggle ${privacyMode ? 'ds3-privacy-toggle--active' : ''}`}
               title={privacyMode ? t('dataSecurity.privacyOnHint') : t('dataSecurity.privacyOffHint')}
+              onClick={() => navigate('/settings#privacy')}
             >
               {privacyMode
                 ? <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94" /><path d="M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19" /><line x1="1" y1="1" x2="23" y2="23" /></svg>
                 : <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>}
               <span style={{ fontSize: 12 }}>{privacyMode ? t('dataSecurity.privacyOn') : t('dataSecurity.privacyOff')}</span>
-            </div>}
+            </button>}
           </div>
         </aside>
 
         <div className="ds3-main">
           <Suspense fallback={<div className="sec-loading">{t('dataSecurity.loading')}</div>}>
           {activeTab === 'overview' && <OverviewTab stats={stats} engineStatus={engineStatus} emailReviewStats={emailReviewStats} onOpenOutbound={() => setActiveTab('outbound-emails')} loadFailed={loadFailed} />}
-          {activeTab === 'outbound-emails' && <OutboundEmailReviewsTab privacyMode={effectivePrivacy} />}
+          {activeTab === 'outbound-emails' && <OutboundEmailReviewsTab privacyMode={privacyMode} />}
           {activeTab === 'policy' && <PolicyTab />}
-          {activeTab === 'incidents' && <IncidentsTab selectedId={selectedId} onSelect={id => navigate(id ? `${basePath}/incidents/${id}` : `${basePath}/incidents`)} privacyMode={effectivePrivacy} />}
-          {activeTab === 'http-sessions' && <HttpSessionsTab selectedId={selectedId} onSelect={id => navigate(id ? `${basePath}/http-sessions/${id}` : `${basePath}/http-sessions`)} privacyMode={effectivePrivacy} privacyUnavailable={privacyLoading || privacyError} />}
+          {activeTab === 'incidents' && <IncidentsTab selectedId={selectedId} onSelect={id => navigate(id ? `${basePath}/incidents/${id}` : `${basePath}/incidents`)} privacyMode={privacyMode} />}
+          {activeTab === 'http-sessions' && <HttpSessionsTab selectedId={selectedId} onSelect={id => navigate(id ? `${basePath}/http-sessions/${id}` : `${basePath}/http-sessions`)} privacyMode={privacyMode} privacyUnavailable={privacyLoading || privacyError} />}
           {activeTab === 'settings' && (isPortal ? <TimePolicyTab /> : <SettingsTab />)}
           </Suspense>
         </div>

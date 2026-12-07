@@ -776,6 +776,69 @@ impl VigilDb {
         &self,
         review: &EmailDataSecurityReview,
     ) -> Result<()> {
+        let mut connection = self.pool.acquire().await?;
+        Self::write_email_review(&mut connection, review)
+            .await
+            .map(|_| ())
+    }
+
+    /// Commit the intake audit before SMTP starts inspection. A busy database
+    /// must leave the sender time to receive a temporary failure and retry.
+    pub async fn begin_mta_email_audit(&self, review: &EmailDataSecurityReview) -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut tx = self.pool.begin().await?;
+            // Also bound the server-side write if the client deadline expires
+            // while PostgreSQL is waiting on a lock. SET LOCAL ends with tx.
+            sqlx::query("SET LOCAL statement_timeout = '750ms'")
+                .execute(&mut *tx)
+                .await?;
+            anyhow::ensure!(
+                Self::write_email_review(&mut tx, review).await?,
+                "MTA intake audit already has a terminal review"
+            );
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("MTA intake audit deadline exceeded"))?
+    }
+
+    /// Retain a richer prior inspection while applying a confirmed MTA
+    /// disposition even when the generic review quality guard skips its update.
+    pub async fn upsert_final_mta_email_review(
+        &self,
+        review: &EmailDataSecurityReview,
+    ) -> Result<()> {
+        let mut connection = self.pool.acquire().await?;
+        if Self::write_email_review(&mut connection, review).await? {
+            return Ok(());
+        }
+        let result = sqlx::query(
+            "UPDATE data_security_email_reviews
+             SET action=$2, delivery_status=$3, quarantine_id=$4,
+                 verdict_id=COALESCE($5, verdict_id), updated_at=$6
+             WHERE dedupe_key=$1 AND session_id=$7 AND source='mta_proxy'",
+        )
+        .bind(&review.dedupe_key)
+        .bind(review.action.to_string())
+        .bind(&review.delivery_status)
+        .bind(&review.quarantine_id)
+        .bind(review.verdict_id.map(|id| id.to_string()))
+        .bind(review.updated_at.to_rfc3339())
+        .bind(review.session_id.to_string())
+        .execute(&mut *connection)
+        .await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "MTA audit outcome was not persisted"
+        );
+        Ok(())
+    }
+
+    async fn write_email_review(
+        connection: &mut sqlx::PgConnection,
+        review: &EmailDataSecurityReview,
+    ) -> Result<bool> {
         if review.dedupe_key.trim().is_empty() {
             anyhow::bail!("email review dedupe_key must not be empty");
         }
@@ -795,7 +858,7 @@ impl VigilDb {
         let mail_from = review.mail_from.as_deref().map(mask_email_address);
         let subject = review.subject.as_deref().map(|_| "[REDACTED]".to_string());
 
-        sqlx::query(
+        let written = sqlx::query(
             r#"
             INSERT INTO data_security_email_reviews (
                 id, session_id, dedupe_key, source, mail_direction, audit_class,
@@ -840,6 +903,9 @@ impl VigilDb {
                 COALESCE(EXCLUDED.inspection_reason, '') LIKE '%content_scan_not_run%'
                 AND COALESCE(data_security_email_reviews.inspection_reason, '') NOT LIKE '%content_scan_not_run%'
                 AND data_security_email_reviews.inspection_status <> 'failed'
+            ) AND NOT (
+                EXCLUDED.source = 'mta_proxy' AND COALESCE(EXCLUDED.delivery_status, '') = 'mta_audit_pending'
+                AND COALESCE(data_security_email_reviews.delivery_status, '') <> 'mta_audit_pending'
             )
             "#,
         )
@@ -872,9 +938,48 @@ impl VigilDb {
         .bind(review.encrypted)
         .bind(review.created_at.to_rfc3339())
         .bind(review.updated_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(connection)
         .await?;
 
+        Ok(written.rows_affected() == 1)
+    }
+
+    /// Resolve this MTA reservation without changing another terminal outcome.
+    /// A missing initial insert may still commit after recovery. Publish a
+    /// minimal receipt first so that its delayed pending write cannot undo it.
+    pub async fn finish_pending_mta_audit(
+        &self,
+        session_id: Uuid,
+        action: vigilyx_core::EmailReviewAction,
+        status: &str,
+        verdict_id: Option<Uuid>,
+        started_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO data_security_email_reviews
+                (id, session_id, dedupe_key, source, action, delivery_status, created_at, updated_at,
+                 verdict_id, inspection_status, inspection_reason)
+             SELECT $6,$6,$1,'mta_proxy',$2,$3,t.started,$4,$5,'incomplete','inspection_metadata_unavailable'
+             FROM (SELECT COALESCE($7::text,
+                 (SELECT created_at FROM data_security_email_reviews WHERE dedupe_key=$1)) AS started) t
+             WHERE t.started IS NOT NULL
+             ON CONFLICT (dedupe_key) DO UPDATE SET
+                 action=EXCLUDED.action, delivery_status=EXCLUDED.delivery_status,
+                 updated_at=EXCLUDED.updated_at,
+                 verdict_id=COALESCE(data_security_email_reviews.verdict_id, EXCLUDED.verdict_id)
+             WHERE data_security_email_reviews.source='mta_proxy'
+               AND data_security_email_reviews.session_id=EXCLUDED.session_id
+               AND data_security_email_reviews.delivery_status='mta_audit_pending'",
+        )
+        .bind(format!("session:{session_id}"))
+        .bind(action.to_string())
+        .bind(status)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(verdict_id.map(|id| id.to_string()))
+        .bind(session_id.to_string())
+        .bind(started_at.map(|time| time.to_rfc3339()))
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

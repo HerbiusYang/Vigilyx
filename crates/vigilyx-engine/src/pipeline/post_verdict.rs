@@ -14,12 +14,17 @@ use tokio::sync::{RwLock, Semaphore, broadcast};
 use tracing::{debug, error};
 use uuid::Uuid;
 use vigilyx_core::models::{EmailSession, SecurityVerdictSummary, WsMessage};
-use vigilyx_core::security::{AlertLevel, AlertRecord};
+use vigilyx_core::security::{AlertLevel, AlertRecord, InspectionCoverage};
 use vigilyx_db::VigilDb;
+use vigilyx_db::security::quarantine::QuarantineReleaseRescanResult;
 
 use crate::alert::AlertEngine;
 use crate::ioc::IocManager;
 use crate::metrics::EngineMetrics;
+use crate::orchestrator::{
+    MODULE_DEPENDENCY_UNAVAILABLE_CATEGORY, MODULE_EXECUTION_FAILED_CATEGORY,
+    MODULE_EXECUTION_TIMEOUT_CATEGORY,
+};
 use crate::temporal::temporal_analyzer::TemporalAnalyzer;
 use vigilyx_core::security::SecurityVerdict;
 use vigilyx_soar::alert::AlertSignals;
@@ -163,25 +168,28 @@ pub(crate) async fn run_post_verdict(
     session: &Arc<EmailSession>,
     verdict_result: &SecurityVerdict,
     results: &std::collections::HashMap<String, crate::module::ModuleResult>,
+    verdict_already_stored: bool,
 ) {
     let session_id = session.id;
 
     // 1. Store verdict and module results to DB atomically (single
     // transaction): concurrent analyses of the same session must never leave
     // a verdict from analysis A next to module rows from analysis B.
-    let results_refs: Vec<&_> = results.values().collect();
-    let verdict_stored = if let Err(e) = ctx
-        .db
-        .insert_verdict_with_module_results(verdict_result, &results_refs)
-        .await
-    {
-        error!(
-            session_id = %session_id,
-            "Failed to store verdict and module results: {}", e
-        );
-        false
-    } else {
+    let verdict_stored = if verdict_already_stored {
         true
+    } else {
+        let results_refs: Vec<&_> = results.values().collect();
+        match ctx
+            .db
+            .insert_verdict_with_module_results(verdict_result, &results_refs)
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                error!(%session_id, %error, "Failed to store verdict and module results");
+                false
+            }
+        }
     };
 
     // A quarantine release is authorized only by the verdict produced for
@@ -192,16 +200,33 @@ pub(crate) async fn run_post_verdict(
     if verdict_stored && let Some(release) = session.release_rescan.as_ref() {
         let request_id = release.request_id.to_string();
         let session_id_text = session_id.to_string();
-        let verdict_id = verdict_result.id.to_string();
+        let inspection_complete = verdict_result.inspection_coverage
+            == InspectionCoverage::Complete
+            && verdict_result.modules_run > 0
+            && !verdict_result.has_incomplete_inspection()
+            && !results.values().any(|result| {
+                result.categories.iter().any(|category| {
+                    matches!(
+                        category.as_str(),
+                        MODULE_DEPENDENCY_UNAVAILABLE_CATEGORY
+                            | MODULE_EXECUTION_FAILED_CATEGORY
+                            | MODULE_EXECUTION_TIMEOUT_CATEGORY,
+                    )
+                })
+            });
+        let result = QuarantineReleaseRescanResult {
+            verdict_id: verdict_result.id.to_string(),
+            threat_level: verdict_result.threat_level.to_string(),
+            content_sha256: release.content_sha256.clone(),
+            inspection_complete,
+        };
         match ctx
             .db
             .quarantine_complete_release_rescan(
                 &release.quarantine_id,
                 &request_id,
                 &session_id_text,
-                &verdict_id,
-                &verdict_result.threat_level.to_string(),
-                &release.content_sha256,
+                &result,
             )
             .await
         {
@@ -550,10 +575,7 @@ fn incomplete_inspection_alert_reason(
     session: &EmailSession,
     verdict: &SecurityVerdict,
 ) -> Option<String> {
-    let inspection_error = session
-        .error_reason
-        .as_deref()
-        .filter(|reason| reason.starts_with("inspection:"));
+    let inspection_error = session.inspection_error();
     let coverage_flag = crate::pipeline::verdict::has_incomplete_inspection(verdict);
     match (coverage_flag, inspection_error) {
         (false, None) => None,

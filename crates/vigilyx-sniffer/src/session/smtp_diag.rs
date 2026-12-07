@@ -69,8 +69,8 @@ impl ShardedSessionManager {
             Ok(mut content) => {
                 session_data.session.email_count += 1;
                 let is_complete = parser_complete
-                    && session_data.client_stream.gap_bytes_skipped == 0
-                    && session_data.server_stream.gap_bytes_skipped == 0;
+                    && !session_data.client_stream.has_capture_gap()
+                    && !session_data.server_stream.has_capture_gap();
                 Self::retain_raw_mime_for_gap(&mut content, &email_data, is_complete);
                 let headers_len = content.headers.len();
                 let has_message_id = content.get_header("Message-ID").is_some();
@@ -98,7 +98,11 @@ impl ShardedSessionManager {
                     },
                     true,
                 ) {
-                    self.enqueue_smtp_relay_probe(session_data, message_id);
+                    self.observe_smtp_relay_restore(
+                        &session_data.session,
+                        session_data.last_packet_at,
+                        message_id,
+                    );
                 }
                 self.log_smtp_restore_resolution(
                     session_data,
@@ -174,8 +178,8 @@ impl ShardedSessionManager {
                 session_data.session.content.is_complete = false;
                 session_data.session.error_reason =
                     Some(format!("inspection:mime_parse_failed:{e:?}"));
-                if session_data.client_stream.gap_bytes_skipped > 0
-                    || session_data.server_stream.gap_bytes_skipped > 0
+                if session_data.client_stream.has_capture_gap()
+                    || session_data.server_stream.has_capture_gap()
                 {
                     Self::merge_inspection_reason(
                         &mut session_data.session.error_reason,
@@ -282,6 +286,9 @@ impl ShardedSessionManager {
             );
         }
 
+        session_data.client_processed_offset = reassembled_len;
+        session_data.client_stream.prepend_shift = 0;
+
         let mut pending_restore_issue_trigger = None;
         self.handle_smtp_client_commands(
             session_data,
@@ -293,9 +300,6 @@ impl ShardedSessionManager {
             commands,
             &mut pending_restore_issue_trigger,
         );
-
-        session_data.client_processed_offset = reassembled_len;
-        session_data.client_stream.prepend_shift = 0;
     }
 
     #[inline]
@@ -568,8 +572,8 @@ impl ShardedSessionManager {
 
     #[inline]
     pub(super) fn smtp_restore_diag_hint(session_data: &Sessiondata) -> &'static str {
-        let has_gap_signal = session_data.client_stream.gap_bytes_skipped > 0
-            || session_data.server_stream.gap_bytes_skipped > 0;
+        let has_gap_signal = session_data.client_stream.has_capture_gap()
+            || session_data.server_stream.has_capture_gap();
         let has_pending_segments = session_data.client_stream.pending_segments() > 0
             || session_data.server_stream.pending_segments() > 0
             || session_data.client_stream.prepend_shift > 0

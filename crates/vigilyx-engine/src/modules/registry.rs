@@ -23,6 +23,7 @@ use super::attach_scan::AttachScanModule;
 use super::av_attach_scan::AvAttachScanModule;
 use super::av_eml_scan::AvEmlScanModule;
 use super::content_scan::ContentScanModule;
+use super::domain_impersonation::DomainImpersonationModule;
 use super::domain_verify::DomainVerifyModule;
 use super::header_scan::HeaderScanModule;
 use super::html_scan::HtmlScanModule;
@@ -35,7 +36,6 @@ use super::mime_scan::MimeScanModule;
 use super::process_sandbox_scan::ProcessSandboxScanModule;
 use super::prompt_injection_scan::PromptInjectionScanModule;
 use super::rmm_detect::RmmDetectModule;
-use super::toad_detect::ToadDetectModule;
 use super::transaction_correlation::TransactionCorrelationModule;
 use super::url_sandbox_scan::UrlSandboxScanModule;
 use super::verdict_module::VerdictModule;
@@ -208,12 +208,12 @@ pub async fn build_module_registry(
     register(&mut modules, Arc::new(AitmDetectModule::new()));
     register(&mut modules, Arc::new(RmmDetectModule::new()));
     register(&mut modules, Arc::new(PromptInjectionScanModule::new()));
-    register(&mut modules, Arc::new(ToadDetectModule::new()));
     register(
         &mut modules,
         Arc::new(SemanticScanModule::new(nlp_remote).with_intent_model(IntentModel::from_env())),
     );
     register(&mut modules, Arc::new(DomainVerifyModule::new()));
+    register(&mut modules, Arc::new(DomainImpersonationModule::new()));
     register(
         &mut modules,
         Arc::new(IdentityAnomalyModule::new(Some(Arc::clone(&db_service)))),
@@ -658,20 +658,15 @@ async fn build_sandbox_client() -> Option<Arc<crate::external::sandbox::SandboxC
                 version = status.version.as_deref().unwrap_or("unknown"),
                 pending, running, "CAPEv2 sandbox service connected"
             );
-            Some(Arc::new(client))
         }
-        Ok(Err(e)) => {
-            info!(
-                "CAPEv2 sandbox service unavailable: {}, sandbox module disabled",
-                e
-            );
-            None
+        Ok(Err(error)) => {
+            warn!(%error, "CAPEv2 sandbox is not ready; configured scanner will retry at runtime");
         }
         Err(_) => {
-            info!("CAPEv2 sandbox service connection timed out, sandbox module disabled");
-            None
+            warn!("CAPEv2 sandbox connection timed out; configured scanner will retry at runtime");
         }
     }
+    Some(Arc::new(client))
 }
 
 fn build_process_sandbox() -> (

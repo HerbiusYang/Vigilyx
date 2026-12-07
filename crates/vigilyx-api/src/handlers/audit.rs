@@ -22,9 +22,11 @@ pub async fn list_audit_logs(
         .unwrap_or(0u32);
     match state.engine_db.list_audit_logs(limit, offset).await {
         Ok((items, total)) => {
-            ApiResponse::ok(serde_json::json!({ "items": items, "total": total }))
+            ApiResponse::ok(serde_json::json!({ "items": items, "total": total })).into_response()
         }
-        Err(e) => ApiResponse::<serde_json::Value>::internal_err(&e, "Operation failed"),
+        Err(e) => {
+            ApiResponse::<serde_json::Value>::server_error(&e, "List audit logs").into_response()
+        }
     }
 }
 
@@ -44,8 +46,10 @@ pub async fn list_login_history(
         .unwrap_or(0u32);
     match state.engine_db.list_login_history(limit, offset).await {
         Ok((items, total)) => {
-            ApiResponse::ok(serde_json::json!({ "items": items, "total": total }))
+            ApiResponse::ok(serde_json::json!({ "items": items, "total": total })).into_response()
         }
-        Err(e) => ApiResponse::<serde_json::Value>::internal_err(&e, "Operation failed"),
+        Err(e) => {
+            ApiResponse::<serde_json::Value>::server_error(&e, "List login history").into_response()
+        }
     }
 }

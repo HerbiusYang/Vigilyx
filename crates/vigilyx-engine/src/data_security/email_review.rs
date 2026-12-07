@@ -126,10 +126,9 @@ pub fn build_email_review_with_class(
         attachments_scanned: inspection
             .map(|inspection| inspection.attachments_scanned as u32)
             .unwrap_or(0),
-        attachment_inspection_complete: inspection
-            .map(|inspection| inspection.complete)
-            .unwrap_or(false),
-        encrypted: session.content.is_encrypted,
+        attachment_inspection_complete: inspection.is_some_and(|inspection| inspection.complete)
+            && !session.content.has_uninspected_smime(),
+        encrypted: inspection_status == EmailInspectionStatus::Encrypted,
         created_at: session.started_at,
         updated_at: Utc::now(),
     }
@@ -187,29 +186,26 @@ pub fn inspection_status(
     session: &EmailSession,
     inspection: Option<&EmailDlpInspection>,
 ) -> EmailInspectionStatus {
-    if session.content.is_encrypted {
+    if session.content.is_encrypted
+        || session
+            .content
+            .smime_parts
+            .values()
+            .any(|part| *part == vigilyx_core::SmimeInspection::Encrypted)
+    {
         return EmailInspectionStatus::Encrypted;
     }
     // Capture/parser anomalies are part of the content-coverage axis.  A
     // scanner may still return useful hits, but it cannot prove a clean,
     // complete inspection when the upstream session reports an inspection
     // error.
-    if session
-        .error_reason
-        .as_deref()
-        .is_some_and(|error| error.starts_with("inspection:"))
-    {
+    if session.inspection_error().is_some() {
         return EmailInspectionStatus::Incomplete;
     }
     let Some(inspection) = inspection else {
         return EmailInspectionStatus::Incomplete;
     };
-    if !session.content.is_complete
-        || session.content.truncated
-        || session.content.dropped_attachments > 0
-        || session.content.links_truncated
-        || !inspection.complete
-    {
+    if session.content.has_inspection_coverage_gap() || !inspection.complete {
         return EmailInspectionStatus::Incomplete;
     }
     EmailInspectionStatus::Inspected
@@ -225,6 +221,15 @@ fn inspection_reason(
     }
 
     let mut reasons = Vec::new();
+    for part in session.content.smime_parts.values() {
+        match part {
+            vigilyx_core::SmimeInspection::Encrypted => reasons.push("smime_encrypted".to_string()),
+            vigilyx_core::SmimeInspection::Unreadable => {
+                reasons.push("smime_unreadable".to_string())
+            }
+            vigilyx_core::SmimeInspection::Extracted => {}
+        }
+    }
     if let Some(error) = session.error_reason.as_deref()
         && let Some(reason) = error.strip_prefix("inspection:")
     {
@@ -620,6 +625,7 @@ mod tests {
             threat_level: None,
             threat_type: None,
             source: SessionSource::Sniffer,
+            transport_tls: None,
             smtp_helo: None,
             release_rescan: None,
         }
@@ -710,6 +716,39 @@ mod tests {
             review.inspection_reason.as_deref(),
             Some("content_scan_not_run")
         );
+    }
+
+    #[test]
+    fn smime_review_distinguishes_message_encryption_from_parser_truncation() {
+        let scan = EmailDlpInspection {
+            complete: true,
+            ..Default::default()
+        };
+        for (part, status, reason) in [
+            (
+                vigilyx_core::SmimeInspection::Encrypted,
+                EmailInspectionStatus::Encrypted,
+                "smime_encrypted",
+            ),
+            (
+                vigilyx_core::SmimeInspection::Unreadable,
+                EmailInspectionStatus::Incomplete,
+                "smime_unreadable",
+            ),
+        ] {
+            let mut session = session();
+            session.content.smime_parts.insert("container".into(), part);
+            assert_eq!(inspection_status(&session, Some(&scan)), status);
+            assert_eq!(
+                inspection_reason(&session, Some(&scan)).as_deref(),
+                Some(reason)
+            );
+            session.content.truncated = true;
+            assert_eq!(
+                inspection_reason(&session, Some(&scan)).unwrap(),
+                format!("parser_truncated,{reason}")
+            );
+        }
     }
 
     #[test]

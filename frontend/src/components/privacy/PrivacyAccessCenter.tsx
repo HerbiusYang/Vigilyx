@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { PrivacyResourceType } from '../../types'
 import { approvePrivacyRequest, rejectPrivacyRequest, setPrivacyFactor, usePrivacyAccess } from '../../hooks/usePrivacyAccess'
-import { usePrivacyPolicy } from '../../hooks/usePrivacyPolicy'
+import { updatePrivacyPolicy, usePrivacyPolicy } from '../../hooks/usePrivacyPolicy'
 import { PrivacyAccessPanel } from './PrivacyAccessPanel'
 
 function requestTime(value: string): string {
@@ -23,9 +23,25 @@ export default function PrivacyAccessCenter() {
   const [operatorFactor, setOperatorFactor] = useState('')
   const [operatorFactorConfirmation, setOperatorFactorConfirmation] = useState('')
   const [factorBusy, setFactorBusy] = useState(false)
+  const [policyBusy, setPolicyBusy] = useState(false)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionMessage, setActionMessage] = useState<string | null>(null)
+
+  const toggleGlobalPolicy = async (nextEnabled: boolean) => {
+    if (policyBusy || policy.loading || !access.canManagePolicy) return
+    setPolicyBusy(true)
+    setActionError(null)
+    setActionMessage(null)
+    try {
+      await updatePrivacyPolicy(nextEnabled)
+      setActionMessage(t('privacy.globalPolicySaved'))
+    } catch {
+      setActionError(t('privacy.globalPolicySaveFailed'))
+    } finally {
+      setPolicyBusy(false)
+    }
+  }
 
   const pendingRequests = useMemo(
     () => access.requests.filter(request => request.status === 'requested'),
@@ -169,7 +185,25 @@ export default function PrivacyAccessCenter() {
             <strong>{policy.enabled ? t('privacy.globalPolicyEnabled') : t('privacy.globalPolicyDisabled')}</strong>
             <small>{policy.error ? t('privacy.globalPolicyUnavailable') : (policy.enabled ? t('privacy.globalPolicyEnabledHint') : t('privacy.globalPolicyDisabledHint'))}</small>
           </div>
-          <span className="privacy-access-message" role="note">{t('privacy.globalPolicyEnforced')}</span>
+          <div className="privacy-form-field">
+            <span>{t('privacy.defaultRedaction')}</span>
+            <strong>{policy.enabled ? t('privacy.globalPolicyEnabledValue') : t('privacy.globalPolicyDisabledValue')}</strong>
+            <small>{t('privacy.twoPersonControl')}</small>
+          </div>
+          {access.canManagePolicy ? (
+            <button
+              type="button"
+              className={`privacy-access-button ${policy.enabled ? 'privacy-access-button--danger' : ''}`}
+              disabled={policyBusy || policy.loading}
+              onClick={() => void toggleGlobalPolicy(!policy.enabled)}
+            >
+              {policyBusy
+                ? t('privacy.globalPolicySaving')
+                : t(policy.enabled ? 'privacy.globalPolicyDisable' : 'privacy.globalPolicyEnable')}
+            </button>
+          ) : (
+            <span className="privacy-access-message" role="note">{t('privacy.globalPolicyAdminOnly')}</span>
+          )}
         </div>
       </section>
 

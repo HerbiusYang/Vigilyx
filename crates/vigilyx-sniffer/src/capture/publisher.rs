@@ -31,7 +31,7 @@ pub struct DataPublisher {
     runtime_handle: Option<tokio::runtime::Handle>,
     /// emailSessionWaitPublishcount ()
     email_pending: Arc<AtomicU64>,
-    /// due toQueuefull dropofemailSessioncount (Monitor)
+    /// Email snapshots dropped at the queue limit or left unconfirmed by HTTP.
     email_dropped: Arc<AtomicU64>,
     /// XADD failures after all retries exhausted (sessions permanently lost)
     xadd_failures: Arc<AtomicU64>,
@@ -46,9 +46,83 @@ pub enum PublishMode {
         client: Arc<reqwest::Client>,
         api_url: String,
     },
-    /// No-op (disabled)
-    #[allow(dead_code)]
-    None,
+}
+
+#[derive(serde::Deserialize)]
+struct SessionImportReply {
+    success: bool,
+    data: Option<SessionImportCounts>,
+}
+
+#[derive(serde::Deserialize)]
+struct SessionImportCounts {
+    imported: usize,
+    total: usize,
+}
+
+enum SessionImportOutcome {
+    Confirmed,
+    TooLarge,
+}
+
+async fn post_email_sessions(
+    client: &reqwest::Client,
+    url: &str,
+    sessions: &[EmailSession],
+) -> anyhow::Result<SessionImportOutcome> {
+    let response = client.post(url).json(sessions).send().await?;
+    if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+        return Ok(SessionImportOutcome::TooLarge);
+    }
+    anyhow::ensure!(response.status().is_success(), "HTTP {}", response.status());
+    let reply: SessionImportReply = response.json().await?;
+    anyhow::ensure!(
+        reply.success
+            && reply.data.is_some_and(
+                |counts| counts.imported == sessions.len() && counts.total == sessions.len()
+            ),
+        "API did not confirm all {} session snapshots",
+        sessions.len(),
+    );
+    Ok(SessionImportOutcome::Confirmed)
+}
+
+/// Return the number of unconfirmed snapshots, including individual records
+/// larger than the endpoint limit. Preserve input order when a batch is split.
+async fn publish_http_email_sessions(
+    client: &reqwest::Client,
+    url: &str,
+    sessions: &[EmailSession],
+) -> u64 {
+    let mut batches = vec![sessions];
+    let mut failed = 0;
+    while let Some(batch) = batches.pop() {
+        for attempt in 1..=XADD_MAX_RETRIES {
+            match post_email_sessions(client, url, batch).await {
+                Ok(SessionImportOutcome::Confirmed) => break,
+                Ok(SessionImportOutcome::TooLarge) => {
+                    if batch.len() > 1 {
+                        let (left, right) = batch.split_at(batch.len() / 2);
+                        batches.push(right);
+                        batches.push(left);
+                    } else {
+                        failed += 1;
+                        error!(session_id = %batch[0].id, "Email snapshot exceeds HTTP import limit");
+                    }
+                    break;
+                }
+                Err(error) if attempt == XADD_MAX_RETRIES => {
+                    failed += batch.len() as u64;
+                    error!(count = batch.len(), attempt, %error, "HTTP email import unconfirmed after retries");
+                }
+                Err(_) => {
+                    let backoff_ms = XADD_BASE_BACKOFF_MS * (1 << (attempt - 1));
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                }
+            }
+        }
+    }
+    failed
 }
 
 impl DataPublisher {
@@ -177,34 +251,12 @@ impl DataPublisher {
             PublishMode::Http { client, api_url } => {
                 let client = client.clone();
                 let api_url = api_url.clone();
+                let dropped = self.email_dropped.clone();
                 handle.spawn(async move {
                     let url = format!("{}/api/import/sessions", api_url);
-                    let mut last_error = None;
-                    for attempt in 1..=XADD_MAX_RETRIES {
-                        match client.post(&url).json(&sessions).send().await {
-                            Ok(response) if response.status().is_success() => {
-                                last_error = None;
-                                break;
-                            }
-                            Ok(response) => {
-                                last_error = Some(format!("HTTP {}", response.status()));
-                            }
-                            Err(error) => {
-                                last_error = Some(error.to_string());
-                            }
-                        }
-                        if attempt < XADD_MAX_RETRIES {
-                            let backoff_ms = XADD_BASE_BACKOFF_MS * (1 << (attempt - 1));
-                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                        }
-                    }
-                    if let Some(error) = last_error {
-                        error!(
-                            count = sessions.len(),
-                            attempts = XADD_MAX_RETRIES,
-                            "HTTP email session publish failed after retries; sessions not acknowledged: {}",
-                            error
-                        );
+                    let failed = publish_http_email_sessions(&client, &url, &sessions).await;
+                    if failed > 0 {
+                        dropped.fetch_add(failed, Ordering::Relaxed);
                     }
                     // Publishcomplete, WaitPublishcount
                     let _ =
@@ -212,14 +264,6 @@ impl DataPublisher {
                             Some(v.saturating_sub(session_count))
                         });
                 });
-            }
-            PublishMode::None => {
-                // Publish, Process - immediatelyFreeWaitPublishcount
-                let _ =
-                    self.email_pending
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                            Some(v.saturating_sub(session_count))
-                        });
             }
         }
     }
@@ -349,7 +393,131 @@ impl DataPublisher {
                     }
                 });
             }
-            PublishMode::None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn reply_import(listener: &TcpListener, status: &str, reply: &str) -> Vec<EmailSession> {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut request = BufReader::new(socket);
+        let mut content_length = None;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(request.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; content_length.unwrap()];
+        request.read_exact(&mut body).await.unwrap();
+        let batch: Vec<EmailSession> = serde_json::from_slice(&body).unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len(),
+        );
+        request
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        batch
+    }
+
+    #[tokio::test]
+    async fn http_import_retries_until_the_api_confirms_every_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let session = EmailSession::new(
+            vigilyx_core::Protocol::Smtp,
+            "192.0.2.1".into(),
+            40000,
+            "198.51.100.1".into(),
+            25,
+        );
+        let session_id = session.id;
+        let server = tokio::spawn(async move {
+            for reply in [
+                r#"{"success":true,"data":{"imported":0,"total":1}}"#,
+                r#"{"success":false,"data":{"imported":1,"total":1}}"#,
+                r#"{"success":true,"data":{"imported":1,"total":1}}"#,
+            ] {
+                let batch = reply_import(&listener, "200 OK", reply).await;
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].id, session_id);
+            }
+        });
+        let publisher = DataPublisher::new(PublishMode::Http {
+            client: Arc::new(reqwest::Client::builder().no_proxy().build().unwrap()),
+            api_url: format!("http://{address}"),
+        });
+        publisher.publish(vec![session]);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the same batch must be retried twice")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_import_splits_413_in_order_and_counts_failed_single_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sessions = ["first", "oversized", "last"].map(|subject| {
+            let mut session = EmailSession::new(
+                vigilyx_core::Protocol::Smtp,
+                "192.0.2.1".into(),
+                40000,
+                "198.51.100.1".into(),
+                25,
+            );
+            session.subject = Some(subject.into());
+            session
+        });
+        let server = tokio::spawn(async move {
+            let accepted = r#"{"success":true,"data":{"imported":1,"total":1}}"#;
+            for (subjects, status, reply) in [
+                (
+                    &["first", "oversized", "last"][..],
+                    "413 Payload Too Large",
+                    "",
+                ),
+                (&["first"][..], "200 OK", accepted),
+                (&["oversized", "last"][..], "413 Payload Too Large", ""),
+                (&["oversized"][..], "413 Payload Too Large", ""),
+                (&["last"][..], "200 OK", accepted),
+            ] {
+                let batch = reply_import(&listener, status, reply).await;
+                let actual: Vec<_> = batch
+                    .iter()
+                    .map(|s| s.subject.as_deref().unwrap())
+                    .collect();
+                assert_eq!(actual, subjects);
+            }
+        });
+        let publisher = DataPublisher::new(PublishMode::Http {
+            client: Arc::new(reqwest::Client::builder().no_proxy().build().unwrap()),
+            api_url: format!("http://{address}"),
+        });
+        publisher.publish(Vec::from(sessions));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            server.await.unwrap();
+            while publisher.email_pending.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(publisher.email_dropped.load(Ordering::Relaxed), 1);
     }
 }

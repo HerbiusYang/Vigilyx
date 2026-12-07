@@ -36,6 +36,7 @@ vigilyx-engine = { path = "../vigilyx-engine" }
 
 # Async runtime
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
 
 # TLS
 tokio-rustls = "0.26"
@@ -45,7 +46,7 @@ rustls = "0.23.46"
 rustls-webpki.workspace = true  # RUSTSEC-2026-0049: pin minimum safe version
 
 # DB (load UI settings from the database)
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["sqlite-bundled"] }
 
 # Serialization
 serde.workspace = true
@@ -66,6 +67,7 @@ uuid.workspace = true
 
 # Zero-copy byte buffers
 bytes = "1.12.1"
+memchr = "2"
 
 # CLI arguments
 clap = { version = "4", features = ["derive"] }

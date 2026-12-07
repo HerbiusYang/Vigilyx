@@ -10,7 +10,7 @@ const { apiFetchMock, navigateMock, translateMock, privacyMock, policyMock } = v
   navigateMock: vi.fn(),
   translateMock: vi.fn((key: string, options?: { page?: number }) =>
     key === 'quarantine.pageNum' ? `page ${options?.page}` : key),
-  privacyMock: { lease: null as PrivacyLease | null, error: null as string | null },
+  privacyMock: { context: { current_user: { role_id: 'role-admin', permissions: ['platform.manage'] } }, lease: null as PrivacyLease | null, error: null as string | null },
   policyMock: { enabled: false, loading: false, error: false },
 }))
 
@@ -61,6 +61,7 @@ const entry = (id: string) => ({
 
 describe('Quarantine', () => {
   beforeEach(() => {
+    privacyMock.context.current_user.role_id = 'role-admin'
     privacyMock.lease = null
     privacyMock.error = null
     Object.assign(policyMock, { enabled: false, loading: false, error: false })
@@ -314,4 +315,85 @@ describe('Quarantine', () => {
     // It must not masquerade as a normally quarantined entry.
     expect(screen.queryByText('quarantine.statusQuarantined')).not.toBeInTheDocument()
   })
+
+  it('shows uncertain delivery to auditors without release or reconciliation actions', async () => {
+    privacyMock.context.current_user.role_id = 'role-audit'
+    apiFetchMock.mockImplementation((url: string) => {
+      if (url === '/api/config/deployment-mode') return response({ success: true, data: { mode: 'mta' } })
+      if (url === '/api/security/quarantine/stats') {
+        return response({ success: true, data: { quarantined: 0, releasing: 0, released: 0, release_uncertain: 1, total: 1 } })
+      }
+      if (url.startsWith('/api/security/quarantine?')) {
+        return response({ success: true, data: { items: [{ ...entry('q-uncertain'), status: 'release_uncertain', reconciliation_attempt: 'attempt-1' }] } })
+      }
+      throw new Error(`unexpected request: ${url}`)
+    })
+
+    render(<Quarantine />)
+
+    expect(await screen.findByText('Quarterly report q-uncertain')).toBeInTheDocument()
+    expect(screen.getAllByText('quarantine.statusReleaseUncertain').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('quarantine.releaseUncertainHint')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'quarantine.reconcile' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'quarantine.release' })).not.toBeInTheDocument()
+  })
+
+  it('requires an explicit downstream result and evidence and sends no release request', async () => {
+    const user = userEvent.setup()
+    let status = 'release_uncertain'
+    apiFetchMock.mockImplementation((url: string, options?: RequestInit) => {
+      if (url === '/api/config/deployment-mode') return response({ success: true, data: { mode: 'mta' } })
+      if (url === '/api/security/quarantine/stats') return response({ success: true, data: { total: 1 } })
+      if (url.startsWith('/api/security/quarantine?')) return response({ success: true,
+        data: { items: [{ ...entry('q-case'), status, reconciliation_attempt: 'previous-send' }] } })
+      if (url === '/api/security/quarantine/q-case/reconcile') {
+        expect(JSON.parse(options?.body as string)).toEqual({
+          attempt: 'previous-send', outcome: 'not_delivered', evidence: 'downstream ticket 324',
+        })
+        status = 'quarantined'
+        return response({ success: true, data: { status } })
+      }
+      throw new Error(`unexpected request: ${url}`)
+    })
+    render(<Quarantine />)
+    await user.click(await screen.findByRole('button', { name: 'quarantine.reconcile' }))
+    const save = screen.getByRole('button', { name: 'quarantine.saveConfirmation' })
+    expect(save).toBeDisabled()
+    await user.selectOptions(screen.getByRole('combobox', { name: 'quarantine.downstreamResult' }), 'not_delivered')
+    expect(save).toBeDisabled()
+    await user.type(screen.getByRole('textbox', { name: 'quarantine.downstreamReference' }), 'downstream ticket 324')
+    await user.click(save)
+    expect(await screen.findByRole('button', { name: 'quarantine.release' })).toBeDisabled()
+    expect(apiFetchMock.mock.calls.some(([url]) => String(url).endsWith('/release'))).toBe(false)
+  })
+
+  it('filters held recipients and displays refreshed replies without a delete action', async () => {
+    const user = userEvent.setup()
+    const original = apiFetchMock.getMockImplementation()!
+    let replies = '[250, 550]'
+    apiFetchMock.mockImplementation((url: string, ...args: unknown[]) => {
+      if (url.startsWith('/api/security/quarantine?') && url.includes('status=recipient_hold')) {
+        return response({ success: true, data: { items: [{
+          ...entry('q-1'), delivery_custody: true, recipient_hold_reason: replies,
+        }] } })
+      }
+      if (url === '/api/security/quarantine/q-1/release') {
+        replies = '[550, 250]'
+        return Promise.resolve({ ok: false, status: 409, json: async () => ({ error: 'Directory conflict' }) })
+      }
+      return original(url, ...args)
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<Quarantine />)
+    await user.click(await screen.findByRole('button', { name: 'quarantine.recipientHold' }))
+    await screen.findByText('[250, 550]')
+    expect(screen.queryByRole('button', { name: 'quarantine.delete' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'quarantine.preview' }))
+    await screen.findByText('This is the quarantined message body.')
+    await user.click(screen.getByRole('button', { name: 'quarantine.release' }))
+    await screen.findByText('[550, 250]')
+    expect(screen.queryByText('[250, 550]')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'quarantine.delete' })).not.toBeInTheDocument()
+  })
+
 })

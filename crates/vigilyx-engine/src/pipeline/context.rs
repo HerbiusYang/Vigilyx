@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use vigilyx_core::models::{EmailLink, EmailLinkExtractionSource, EmailSession};
@@ -14,6 +15,7 @@ use crate::module::{ModuleResult, ThreatLevel};
 #[derive(Clone)]
 pub struct SecurityContext {
     pub session: Arc<EmailSession>,
+    raw_eml: Option<Bytes>,
     results: Arc<DashMap<String, ModuleResult>>,
     qr_inspection: Arc<std::sync::OnceLock<crate::modules::html_pixel_art::HtmlQrInspection>>,
     pub started_at: DateTime<Utc>,
@@ -35,6 +37,7 @@ impl SecurityContext {
     pub fn new(session: Arc<EmailSession>) -> Self {
         Self {
             session,
+            raw_eml: None,
             results: Arc::new(DashMap::with_capacity_and_shard_amount(16, 4)),
             qr_inspection: Arc::new(std::sync::OnceLock::new()),
             started_at: Utc::now(),
@@ -49,11 +52,25 @@ impl SecurityContext {
     ) -> Self {
         Self {
             session,
+            raw_eml: None,
             results: Arc::new(DashMap::with_capacity_and_shard_amount(16, 4)),
             qr_inspection: Arc::new(std::sync::OnceLock::new()),
             started_at: Utc::now(),
             internal_domains: domains,
         }
+    }
+
+    /// Attach exact delivery bytes for scanners without adding them to session storage.
+    pub(crate) fn with_raw_eml(mut self, raw_eml: Bytes) -> Self {
+        self.raw_eml = Some(raw_eml);
+        self
+    }
+
+    /// Exact raw MIME from a live SMTP delivery or an existing capture/rescan.
+    pub(crate) fn raw_eml(&self) -> Option<&[u8]> {
+        self.raw_eml
+            .as_deref()
+            .or(self.session.content.raw_mime.as_deref())
     }
 
     /// CheckDomainwhether InternalDomain
@@ -135,10 +152,15 @@ impl SecurityContext {
         observations
     }
 
-    /// Get a snapshot of all completed module results.
+    /// Visit completed results while borrowing one shard at a time. The callback
+    /// must be synchronous and must not re-enter the result map.
+    pub(crate) fn visit_module_results(&self, mut visit: impl FnMut(&str, &ModuleResult)) {
+        for entry in self.results.iter() {
+            visit(entry.key(), entry.value());
+        }
+    }
 
-    /// Returns a clone so the context remains intact for subsequent callers
-    /// (e.g. verdict module reads first, then orchestrator reads the same data).
+    /// Get an owned snapshot of all completed results without draining the context.
     pub async fn module_results(&self) -> HashMap<String, ModuleResult> {
         self.results
             .iter()

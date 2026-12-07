@@ -8,11 +8,8 @@ use std::ops::Deref;
 
 use vigilyx_core::EmailSession;
 
-use super::dlp::{DlpScanResult, scan_text};
+use super::dlp::{DLP_MAX_TOTAL_SCAN_LEN, DlpScanResult, scan_text};
 use crate::modules::attach_content::extract_attachment_text_for_policy;
-
-/// Hard upper bound on the text assembled for one email review.
-const DLP_MAX_SCAN_SIZE: usize = 100 * 1024 * 1024;
 
 /// Result of inspecting the text and retained attachment content of an email.
 #[derive(Debug, Default)]
@@ -32,50 +29,40 @@ impl Deref for EmailDlpInspection {
 
 /// Scan subject, plain text, HTML, and extractable attachment text.
 pub fn scan_email(session: &EmailSession) -> EmailDlpInspection {
-    let mut text = String::new();
+    scan_email_with_limit(session, DLP_MAX_TOTAL_SCAN_LEN)
+}
 
-    if let Some(subject) = &session.subject {
-        text.push_str(subject);
-        text.push('\n');
-    }
-    if let Some(body) = &session.content.body_text {
-        text.push_str(body);
-        text.push('\n');
-    }
-    if let Some(html) = &session.content.body_html {
-        text.push_str(html);
-        text.push('\n');
-    }
-
+fn scan_email_with_limit(session: &EmailSession, byte_limit: usize) -> EmailDlpInspection {
     let attachment_text = extract_attachment_text_for_policy(&session.content.attachments);
-    text.push_str(&attachment_text.text);
-
-    if text.is_empty() {
-        return EmailDlpInspection {
-            result: DlpScanResult::default(),
-            complete: attachment_text.complete && !session.content.truncated,
-            attachments_scanned: attachment_text.scanned_count,
-        };
+    let parts = [
+        session.subject.as_deref(),
+        session.content.body_text.as_deref(),
+        session.content.body_html.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|value| [value, "\n"])
+    .chain(std::iter::once(attachment_text.text.as_str()));
+    let total = parts
+        .clone()
+        .map(str::len)
+        .fold(0usize, usize::saturating_add);
+    let mut text = String::with_capacity(total.min(byte_limit));
+    for part in parts {
+        let end = part.floor_char_boundary(byte_limit - text.len());
+        text.push_str(&part[..end]);
+        if end < part.len() {
+            break;
+        }
     }
 
-    let mut scan_truncated = false;
-    if text.len() > DLP_MAX_SCAN_SIZE {
-        tracing::warn!(
-            session_id = %session.id,
-            text_size = text.len(),
-            max_size = DLP_MAX_SCAN_SIZE,
-            "Email DLP scan truncated: content exceeds 100MB limit"
-        );
-        truncate_to_char_boundary(&mut text, DLP_MAX_SCAN_SIZE);
-        scan_truncated = true;
+    let mut result = scan_text(&text);
+    if text.len() < total {
+        tracing::warn!(session_id = %session.id, total, byte_limit, "Email DLP text exceeded scan limit");
+        result.truncated = true;
     }
-
-    let result = scan_text(&text);
     EmailDlpInspection {
-        complete: attachment_text.complete
-            && !session.content.truncated
-            && !scan_truncated
-            && !result.truncated,
+        complete: attachment_text.complete && !session.content.truncated && !result.truncated,
         result,
         attachments_scanned: attachment_text.scanned_count,
     }
@@ -125,6 +112,7 @@ mod tests {
             threat_level: None,
             threat_type: None,
             source: vigilyx_core::SessionSource::Sniffer,
+            transport_tls: None,
             smtp_helo: None,
             release_rescan: None,
         }
@@ -137,5 +125,21 @@ mod tests {
         session.content.truncated = true;
         let inspection = scan_email(&session);
         assert!(!inspection.complete);
+    }
+
+    #[test]
+    fn projection_budget_preserves_field_order_and_marks_partial_coverage() {
+        let mut session = session_with_body("QA contact qa@example.invalid");
+        session.subject = Some("会议".into());
+        session.content.body_html = Some("附录".into());
+        let full = "会议\nQA contact qa@example.invalid\n附录\n";
+        for limit in 0..=full.len() + 1 {
+            let result = scan_email_with_limit(&session, limit);
+            let reference = scan_text(&full[..full.floor_char_boundary(limit)]);
+            assert_eq!(result.result.details, reference.details);
+            assert_eq!(result.result.matches, reference.matches);
+            assert_eq!(result.result.truncated, limit < full.len());
+            assert_eq!(result.complete, limit >= full.len());
+        }
     }
 }

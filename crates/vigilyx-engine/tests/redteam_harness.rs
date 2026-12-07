@@ -42,7 +42,6 @@ use vigilyx_engine::modules::link_scan::LinkScanModule;
 use vigilyx_engine::modules::mime_scan::MimeScanModule;
 use vigilyx_engine::modules::prompt_injection_scan::PromptInjectionScanModule;
 use vigilyx_engine::modules::rmm_detect::RmmDetectModule;
-use vigilyx_engine::modules::toad_detect::ToadDetectModule;
 use vigilyx_engine::pipeline::config::VerdictConfig;
 use vigilyx_engine::pipeline::verdict::aggregate_verdict_with_session;
 use vigilyx_engine::pipeline::verdict::{ScenarioPatternLists, set_runtime_scenario_patterns};
@@ -412,7 +411,6 @@ async fn redteam_replay() {
         std::sync::Arc::new(AitmDetectModule::new()),
         std::sync::Arc::new(RmmDetectModule::new()),
         std::sync::Arc::new(PromptInjectionScanModule::new()),
-        std::sync::Arc::new(ToadDetectModule::new()),
         std::sync::Arc::new(SemanticScanModule::new(None)),
     ];
 
@@ -934,18 +932,6 @@ async fn redteam_replay() {
                 assert!(
                     has_category("content_scan", "obfuscated_domain_lure"),
                     "homograph geometry must be paired with the browser-open instruction: {results:?}"
-                );
-            }
-            "mal_0108_unsubscribe_call.eml"
-            | "mal_0127_train_refund_call.eml"
-            | "mal_0298_apt_vishing_corp.eml" => {
-                assert!(
-                    !would_deliver,
-                    "callback-phishing message bypassed quarantine: {verdict:?}"
-                );
-                assert!(
-                    has_category("toad_detect", "toad_callback_verb"),
-                    "a recipient-directed phone action must be retained: {results:?}"
                 );
             }
             "mal_0241_css_offscreen.eml"

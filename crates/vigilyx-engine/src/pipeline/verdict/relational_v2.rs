@@ -737,7 +737,9 @@ fn assess_with_policy(
         relations: Vec::new(),
         gaps: Vec::new(),
     };
-    if session.is_none_or(|session| session.content.has_inspection_coverage_gap()) {
+    if session.is_none_or(|session| {
+        session.content.has_inspection_coverage_gap() || session.inspection_error().is_some()
+    }) {
         assessment
             .gaps
             .push("session_coverage_unknown_or_incomplete".to_owned());

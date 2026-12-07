@@ -11,6 +11,7 @@
 //! - CRUD /security/rules -
 //! - GET /security/stats - SecurityStatistics
 //! - GET /security/engine-status - Engine status
+//! - GET /security/semantic-model - Automatic semantic-model telemetry
 //! - POST /security/rescan - scan
 //! - POST /sessions/:id/feedback -
 //! - GET /security/feedback/stats - Statistics
@@ -60,7 +61,7 @@ pub use threat_scene::{
 };
 pub use verdict::{
     get_ds_learning_samples, get_engine_status, get_feedback_stats, get_security_stats,
-    get_session_feedback, get_session_security_results, get_session_verdict,
+    get_semantic_model, get_session_feedback, get_session_security_results, get_session_verdict,
     list_delivery_risk_details, list_recent_verdicts, submit_feedback,
 };
 pub use whitelist::{

@@ -20,13 +20,12 @@ use vigilyx_mta::config::{
     MTA_MAX_RECIPIENTS_DEFAULT, MTA_MAX_RECIPIENTS_MAX, MTA_MAX_RECIPIENTS_MIN,
 };
 
-use super::ApiResponse;
+use super::{ApiResponse, system::heartbeat_is_fresh};
 use crate::AppState;
 use crate::auth::AuthenticatedUser;
 
 const DEPLOYMENT_MODE_KEY: &str = "deployment_mode";
 
-const HEARTBEAT_TIMEOUT_SECS: i64 = 30;
 const MTA_INLINE_TIMEOUT_MIN_SECS: u64 = 1;
 const MTA_INLINE_TIMEOUT_MAX_SECS: u64 = 60;
 const MTA_MAX_CONNECTIONS_MIN: u64 = 1;
@@ -35,24 +34,59 @@ const MTA_PORT_MIN: u64 = 1;
 const MTA_PORT_MAX: u64 = 65535;
 
 fn normalize_mta_config(mta_config: Option<serde_json::Value>) -> Option<serde_json::Value> {
-    match mta_config {
-        Some(serde_json::Value::Object(mut config)) => {
-            config
-                .entry("mta_fail_open".to_string())
-                .or_insert(serde_json::Value::Bool(false));
-            config
-                .entry("mta_max_recipients".to_string())
-                .or_insert(serde_json::json!(MTA_MAX_RECIPIENTS_DEFAULT));
-            let mut normalized = serde_json::Value::Object(config);
-            normalize_mta_numeric_bounds(&mut normalized);
-            Some(normalized)
+    let mut config = mta_config
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let base = config.as_object_mut().expect("configuration is an object");
+    base.insert("mta_fail_open".into(), serde_json::Value::Bool(false));
+
+    for (key, env) in [
+        ("mta_downstream_host", "MTA_DOWNSTREAM_HOST"),
+        ("mta_outbound_host", "MTA_OUTBOUND_HOST"),
+        ("mta_hostname", "MTA_HOSTNAME"),
+        ("mta_local_domains", "MTA_LOCAL_DOMAINS"),
+        ("mta_trusted_upstream_cidrs", "MTA_TRUSTED_UPSTREAM_CIDRS"),
+        ("mta_dlp_action", "MTA_DLP_ACTION"),
+    ] {
+        if let Ok(value) = std::env::var(env) {
+            base.entry(key).or_insert_with(|| value.trim().into());
         }
-        Some(other) => Some(other),
-        None => Some(serde_json::json!({
-            "mta_fail_open": false,
-            "mta_max_recipients": MTA_MAX_RECIPIENTS_DEFAULT
-        })),
     }
+    for (key, env, default) in [
+        ("mta_downstream_port", "MTA_DOWNSTREAM_PORT", 25),
+        ("mta_outbound_port", "MTA_OUTBOUND_PORT", 25),
+        ("mta_inline_timeout_secs", "MTA_INLINE_TIMEOUT_SECS", 8),
+        ("mta_max_connections", "MTA_MAX_CONNECTIONS", 100),
+        (
+            "mta_max_recipients",
+            "MTA_MAX_RECIPIENTS",
+            MTA_MAX_RECIPIENTS_DEFAULT as u64,
+        ),
+    ] {
+        base.entry(key).or_insert_with(|| {
+            std::env::var(env)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(default)
+                .into()
+        });
+    }
+    for (key, env) in [
+        ("mta_starttls", "MTA_DOWNSTREAM_STARTTLS"),
+        ("mta_outbound_starttls", "MTA_OUTBOUND_STARTTLS"),
+        ("mta_dlp_enabled", "MTA_DLP_ENABLED"),
+    ] {
+        base.entry(key).or_insert_with(|| {
+            std::env::var(env)
+                .ok()
+                .and_then(|value| value.parse::<bool>().ok())
+                .unwrap_or(true)
+                .into()
+        });
+    }
+
+    normalize_mta_numeric_bounds(&mut config);
+    Some(config)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,95 +178,63 @@ pub async fn update_deployment_mode(
         .into_response();
     }
 
-    // -- Step 1: merge and save MTA parameters to DB --
-    let mut merged = match state.engine_db.get_config(DEPLOYMENT_MODE_KEY).await {
-        Ok(Some(raw)) => serde_json::from_str::<serde_json::Value>(&raw)
-            .unwrap_or_else(|_| serde_json::json!({})),
-        _ => serde_json::json!({}),
-    };
-    let incoming = serde_json::to_value(&body).unwrap_or_default();
-    if let (Some(base), Some(patch)) = (merged.as_object_mut(), incoming.as_object()) {
-        for (k, v) in patch {
-            if !v.is_null() {
-                base.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    normalize_mta_numeric_bounds(&mut merged);
-
-    if let Some(host) = merged
-        .get("mta_downstream_host")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-    {
-        let port = merged
-            .get("mta_downstream_port")
-            .and_then(|value| value.as_u64())
-            .and_then(|value| u16::try_from(value).ok())
-            .unwrap_or(25);
-        if let Err(msg) = validate_downstream_host(host, port) {
-            return ApiResponse::<serde_json::Value>::err(msg).into_response();
-        }
-    }
-
-    if let Some(host) = merged
-        .get("mta_outbound_host")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .map(str::to_owned)
-    {
-        let port = merged
-            .get("mta_outbound_port")
-            .and_then(|value| value.as_u64())
-            .and_then(|value| u16::try_from(value).ok())
-            .unwrap_or(25);
-        if let Err(reason) = validate_downstream_host(&host, port) {
-            return ApiResponse::<serde_json::Value>::err(format!(
-                "Outbound host blocked: {reason}"
-            ))
-            .into_response();
-        }
-        if let Some(base) = merged.as_object_mut() {
-            base.insert(
-                "mta_outbound_host".to_string(),
-                serde_json::Value::String(host),
-            );
-        }
-    }
-
-    if let Some(hostname) = merged
-        .get("mta_hostname")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|hostname| !hostname.is_empty())
-    {
-        let normalized = match validate_mta_hostname(hostname) {
-            Ok(value) => value,
-            Err(msg) => return ApiResponse::<serde_json::Value>::err(msg).into_response(),
-        };
-
-        if let Some(base) = merged.as_object_mut() {
-            base.insert(
-                "mta_hostname".to_string(),
-                serde_json::Value::String(normalized),
-            );
-        }
-    }
-
-    let json_str = serde_json::to_string(&merged).unwrap_or_default();
-
-    if let Err(e) = state
-        .engine_db
-        .set_config(DEPLOYMENT_MODE_KEY, &json_str)
-        .await
-    {
-        return ApiResponse::<serde_json::Value>::internal_err(
-            &e,
-            "Failed to save deployment config",
+    if body.mta_fail_open == Some(true) {
+        return ApiResponse::<serde_json::Value>::err(
+            "SMTP delivery requires completed security inspection. Fail-open is disabled.",
         )
         .into_response();
+    }
+    if body
+        .mode
+        .as_deref()
+        .is_some_and(|mode| !matches!(mode, "mirror" | "mta"))
+    {
+        return ApiResponse::<serde_json::Value>::err("Invalid deployment mode").into_response();
+    }
+
+    for attempt in 0..3 {
+        let raw = match state.engine_db.get_config(DEPLOYMENT_MODE_KEY).await {
+            Ok(raw) => raw,
+            Err(error) => {
+                return ApiResponse::<serde_json::Value>::internal_err(
+                    &error,
+                    "Failed to load deployment config",
+                )
+                .into_response();
+            }
+        };
+        let mut merged = raw
+            .as_ref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Err(message) = merge_deployment_settings(&mut merged, &body) {
+            return ApiResponse::<serde_json::Value>::err(message).into_response();
+        }
+        match state
+            .engine_db
+            .set_config_if_unchanged(DEPLOYMENT_MODE_KEY, raw.as_deref(), &merged.to_string())
+            .await
+        {
+            Ok(true) => break,
+            Ok(false) if attempt < 2 => continue,
+            Ok(false) => {
+                return (
+                    axum::http::StatusCode::CONFLICT,
+                    ApiResponse::<serde_json::Value>::err(
+                        "Deployment config changed while saving. Retry the update.",
+                    ),
+                )
+                    .into_response();
+            }
+            Err(error) => {
+                return ApiResponse::<serde_json::Value>::internal_err(
+                    &error,
+                    "Failed to save deployment config",
+                )
+                .into_response();
+            }
+        }
     }
 
     // -- Step 2: mode switching is now a deploy-time decision --
@@ -269,6 +271,89 @@ pub async fn update_deployment_mode(
     ApiResponse::ok(resolved).into_response()
 }
 
+fn merge_deployment_settings(
+    merged: &mut serde_json::Value,
+    body: &UpdateDeploymentMode,
+) -> Result<(), String> {
+    let incoming = serde_json::to_value(body).map_err(|error| error.to_string())?;
+    let base = merged.as_object_mut().ok_or("Invalid deployment config")?;
+    if let Some(fields) = incoming.as_object() {
+        for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    base.insert("mta_fail_open".into(), serde_json::Value::Bool(false));
+    normalize_mta_numeric_bounds(merged);
+
+    if body
+        .mta_downstream_host
+        .as_deref()
+        .is_some_and(|host| host.trim().is_empty())
+    {
+        return Err("Downstream SMTP host is required".to_string());
+    }
+    let effective = normalize_mta_config(Some(merged.clone())).unwrap_or_default();
+    let allows_plaintext = std::env::var("VIGILYX_ALLOW_PLAINTEXT_SMTP")
+        .is_ok_and(|value| matches!(value.as_str(), "true" | "1"));
+    for (label, key, port_key, starttls_key, target_changed, transport_changed) in [
+        (
+            "Downstream",
+            "mta_downstream_host",
+            "mta_downstream_port",
+            "mta_starttls",
+            body.mta_downstream_host.is_some() || body.mta_downstream_port.is_some(),
+            body.mta_starttls.is_some(),
+        ),
+        (
+            "Outbound",
+            "mta_outbound_host",
+            "mta_outbound_port",
+            "mta_outbound_starttls",
+            body.mta_outbound_host.is_some() || body.mta_outbound_port.is_some(),
+            body.mta_outbound_starttls.is_some(),
+        ),
+    ] {
+        let host = effective
+            .get(key)
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim();
+        if !host.is_empty() && (target_changed || transport_changed) {
+            if effective
+                .get(starttls_key)
+                .and_then(|value| value.as_bool())
+                == Some(false)
+                && !allows_plaintext
+            {
+                return Err(format!(
+                    "{label} plaintext SMTP requires VIGILYX_ALLOW_PLAINTEXT_SMTP=true on the deployment host"
+                ));
+            }
+            if target_changed {
+                let port = effective
+                    .get(port_key)
+                    .and_then(|value| value.as_u64())
+                    .and_then(|port| u16::try_from(port).ok())
+                    .unwrap_or(25);
+                validate_downstream_host(host, port)?;
+            }
+        }
+        if target_changed && let Some(value) = merged.get_mut(key) {
+            *value = host.into();
+        }
+    }
+
+    if let Some(hostname) = body.mta_hostname.as_deref() {
+        let normalized = validate_mta_hostname(hostname.trim())?;
+        merged["mta_hostname"] = normalized.into();
+    }
+    if let Some(domains) = body.mta_local_domains.as_deref() {
+        merged["mta_local_domains"] = domains.trim().into();
+    }
+
+    Ok(())
+}
+
 fn clamp_json_u64(config: &mut serde_json::Value, key: &str, min: u64, max: u64) {
     let Some(value) = config.get(key).and_then(|value| value.as_u64()) else {
         return;
@@ -302,20 +387,6 @@ fn normalize_mta_numeric_bounds(config: &mut serde_json::Value) {
     );
 }
 
-/// Check if a heartbeat timestamp is within HEARTBEAT_TIMEOUT_SECS.
-fn is_recently_updated(last_update: &str) -> bool {
-    if last_update.is_empty() {
-        return false;
-    }
-    match chrono::DateTime::parse_from_rfc3339(last_update) {
-        Ok(ts) => {
-            let elapsed = Utc::now().signed_duration_since(ts.with_timezone(&Utc));
-            elapsed.num_seconds() < HEARTBEAT_TIMEOUT_SECS
-        }
-        Err(_) => false,
-    }
-}
-
 /// Resolution priority:
 /// 1. `VIGILYX_MODE` env var - highest priority, hard ops override, UI locked
 /// 2. Database (user UI selection)
@@ -328,11 +399,11 @@ async fn resolve_deployment_mode(state: &AppState) -> DeploymentMode {
     // Detect service status from in-memory heartbeats (no docker-proxy calls)
     let sniffer_online = {
         let status = state.monitoring.sniffer_status.read().await;
-        is_recently_updated(&status.last_update)
+        heartbeat_is_fresh(&status.last_update, Utc::now())
     };
     let mta_online = {
         let status = state.monitoring.mta_status.read().await;
-        is_recently_updated(&status.last_update)
+        status.is_online_at(Utc::now())
     };
 
     let detected_services = DetectedServices {
@@ -435,18 +506,18 @@ mod tests {
     #[test]
     fn test_is_recently_updated_valid() {
         let now = Utc::now().to_rfc3339();
-        assert!(is_recently_updated(&now));
+        assert!(heartbeat_is_fresh(&now, Utc::now()));
     }
 
     #[test]
     fn test_is_recently_updated_stale() {
         let old = (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
-        assert!(!is_recently_updated(&old));
+        assert!(!heartbeat_is_fresh(&old, Utc::now()));
     }
 
     #[test]
     fn test_is_recently_updated_empty() {
-        assert!(!is_recently_updated(""));
+        assert!(!heartbeat_is_fresh("", Utc::now()));
     }
 
     #[test]
@@ -469,6 +540,46 @@ mod tests {
         .unwrap();
 
         assert_eq!(config["mta_max_recipients"], 10_000);
+    }
+
+    #[test]
+    fn legacy_fail_open_is_never_reported_as_enabled() {
+        let config =
+            normalize_mta_config(Some(serde_json::json!({ "mta_fail_open": true }))).unwrap();
+        assert_eq!(config["mta_fail_open"], false);
+    }
+
+    #[test]
+    fn patch_keeps_unspecified_fields_and_explicit_empty_domains() {
+        let mut stored = serde_json::json!({
+            "mta_local_domains": "internal.example",
+            "mta_outbound_host": "192.0.2.25",
+            "mta_outbound_port": 25,
+            "mta_fail_open": true
+        });
+        let patch = serde_json::from_value(serde_json::json!({ "mta_local_domains": "" })).unwrap();
+        merge_deployment_settings(&mut stored, &patch).unwrap();
+
+        assert_eq!(stored["mta_local_domains"], "");
+        assert_eq!(stored["mta_outbound_host"], "192.0.2.25");
+        assert_eq!(stored["mta_outbound_port"], 25);
+        assert_eq!(stored["mta_fail_open"], false);
+        assert!(stored.get("mta_downstream_port").is_none());
+    }
+
+    #[test]
+    fn mta_status_requires_a_fresh_online_report() {
+        let now = Utc::now();
+        let mut status = super::super::system::MtaStatus {
+            online: false,
+            last_update: now.to_rfc3339(),
+            ..Default::default()
+        };
+        assert!(!status.is_online_at(now));
+        status.online = true;
+        assert!(status.is_online_at(now));
+        assert!(!status.is_online_at(now + chrono::Duration::seconds(30)));
+        assert!(!status.is_online_at(now - chrono::Duration::seconds(1)));
     }
 
     #[test]

@@ -8,19 +8,27 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
+use crate::audit::{AuditOutbox, AuditReview, Outcome};
 use crate::authentication::AuthenticationVerifier;
 use crate::config::MtaConfig;
 use crate::config::is_trusted_upstream_ip;
-use crate::dlp::{DlpAction, DlpInspection, detect_direction, format_dlp_reason, run_dlp_scan};
+use crate::dlp::{
+    DlpAction, DlpInspection, detect_direction, format_dlp_reason, outbound_dlp_scan_is_clean,
+    run_dlp_scan,
+};
 use crate::metrics::VerdictMetrics;
 use crate::relay::downstream::{DownstreamRelay, RelayResult};
 use crate::relay::quarantine::store_quarantine_id;
-use crate::server::connection::{HandleResult, SmtpConnection};
+use crate::server::connection::{HandleResult, MAX_SESSION_SECS, ReceivedMessage, SmtpConnection};
 
 use vigilyx_core::models::{
     EmailAuditClass, EmailReviewAction, EmailReviewDirection, MailDirection,
@@ -37,7 +45,9 @@ enum ConnectionOutcome {
 }
 
 struct SmtpRuntime<'a> {
+    shutdown: &'a CancellationToken,
     config: &'a MtaConfig,
+    audit: &'a AuditOutbox,
     authentication: &'a AuthenticationVerifier,
     engine: &'a SecurityEngine,
     relay: &'a DownstreamRelay,
@@ -53,12 +63,26 @@ const MTA_DLP_TIMEOUT: Duration = Duration::from_secs(15);
 static MTA_DLP_WORKERS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MTA_DLP_MAX_WORKERS)));
 
-async fn run_dlp_scan_bounded(session: &vigilyx_core::models::EmailSession) -> DlpInspection {
+pub async fn run_dlp_scan_bounded(session: &vigilyx_core::models::EmailSession) -> DlpInspection {
     run_bounded_dlp_task(Arc::clone(&MTA_DLP_WORKERS), MTA_DLP_TIMEOUT, || {
         // Clone only after admission; queued connections do not multiply
         // retained attachment bodies before a worker slot becomes available.
         let session = session.clone();
         move || run_dlp_scan(&session)
+    })
+    .await
+}
+
+async fn run_message_dlp_scan_bounded(
+    session: Arc<vigilyx_core::models::EmailSession>,
+    message: Bytes,
+) -> DlpInspection {
+    run_bounded_dlp_task(Arc::clone(&MTA_DLP_WORKERS), MTA_DLP_TIMEOUT, move || {
+        move || {
+            // A blocking worker may outlive its connection or scan timeout.
+            let _message_memory_lease = message;
+            run_dlp_scan(&session)
+        }
     })
     .await
 }
@@ -110,16 +134,55 @@ enum DeliveryPlan {
     Reject,
 }
 
-#[derive(Debug)]
-struct OutboundDlpDecision {
+enum OutboundDlpDecision {
+    Final(FinalEmailDelivery),
+    Alert,
+}
+
+struct FinalEmailDelivery {
     action: EmailReviewAction,
-    terminate: bool,
     delivery_status: &'static str,
     quarantine_id: Option<String>,
+    reply: Bytes,
+    close: bool,
+}
+
+impl FinalEmailDelivery {
+    fn reply(
+        action: EmailReviewAction,
+        delivery_status: &'static str,
+        reply: &'static [u8],
+    ) -> Self {
+        Self {
+            action,
+            delivery_status,
+            quarantine_id: None,
+            reply: Bytes::from_static(reply),
+            close: false,
+        }
+    }
+
+    fn quarantine(quarantine_id: Option<String>, stored_status: &'static str) -> Self {
+        if let Some(quarantine_id) = quarantine_id {
+            let mut delivery = Self::reply(
+                EmailReviewAction::Quarantine,
+                stored_status,
+                b"250 2.0.0 OK\r\n",
+            );
+            delivery.quarantine_id = Some(quarantine_id);
+            delivery
+        } else {
+            Self::reply(
+                EmailReviewAction::Tempfail,
+                "quarantine_failed",
+                b"451 4.7.1 Quarantine storage unavailable\r\n",
+            )
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn persist_mta_email_review(
+fn build_mta_email_review(
     runtime: &SmtpRuntime<'_>,
     session: &vigilyx_core::models::EmailSession,
     direction: EmailReviewDirection,
@@ -128,8 +191,9 @@ async fn persist_mta_email_review(
     action: EmailReviewAction,
     delivery_status: &str,
     quarantine_id: Option<String>,
-) -> Result<(), String> {
-    let review = build_email_review_with_class(
+    verdict_id: Option<Uuid>,
+) -> AuditReview {
+    let mut review = build_email_review_with_class(
         session,
         direction,
         audit_class,
@@ -139,20 +203,10 @@ async fn persist_mta_email_review(
         Some(delivery_status.to_string()),
         quarantine_id,
     );
-    if let Err(error) = runtime.db.upsert_email_data_security_review(&review).await {
-        error!(session_id = %session.id, %error, "Failed to persist outbound email data-security review");
-        return Err(error.to_string());
-    }
-    if let Some(incident) =
-        vigilyx_engine::data_security::email_review::build_transfer_incident(&review, inspection)
-    {
-        runtime
-            .db
-            .insert_data_security_incident(&incident)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    review.verdict_id = verdict_id;
+    let incident =
+        vigilyx_engine::data_security::email_review::build_transfer_incident(&review, inspection);
+    AuditReview { review, incident }
 }
 
 const SECURITY_INSPECTION_TEMPFAIL_REPLY: &[u8] =
@@ -161,15 +215,10 @@ const SECURITY_INSPECTION_TEMPFAIL_REPLY: &[u8] =
 fn delivery_plan(
     disposition: &VerdictDisposition,
     direction: MailDirection,
-    fail_open: bool,
     outbound_dlp_enabled: bool,
 ) -> DeliveryPlan {
     match disposition {
         VerdictDisposition::Accept => DeliveryPlan::Relay {
-            relay_direction: direction,
-            enforce_outbound_dlp: direction == MailDirection::Outbound && outbound_dlp_enabled,
-        },
-        VerdictDisposition::Tempfail if fail_open => DeliveryPlan::Relay {
             relay_direction: direction,
             enforce_outbound_dlp: direction == MailDirection::Outbound && outbound_dlp_enabled,
         },
@@ -223,59 +272,209 @@ fn sanitize_downstream_reply_text(msg: &str) -> String {
         .collect()
 }
 
-/// Relay the message downstream and write the SMTP reply.
-/// Returns `true` when the downstream accepted the message (250 path).
-async fn relay_and_reply<S, I>(
-    stream: &mut S,
-    relay: &DownstreamRelay,
-    mail_from: Option<&str>,
-    rcpt_to: &[String],
-    raw_eml: &[u8],
-    client_ip: Option<&str>,
-    session_id: I,
-) -> bool
-where
-    S: tokio::io::AsyncWrite + Unpin,
-    I: Copy + std::fmt::Display,
-{
-    match relay
-        .relay_from(mail_from, rcpt_to, raw_eml, client_ip)
-        .await
-    {
-        RelayResult::Accepted => {
-            write_reply(stream, b"250 2.0.0 OK\r\n").await;
-            true
-        }
+#[derive(Debug, PartialEq, Eq)]
+enum RelayReply {
+    Accepted,
+    Failed,
+    Rejected,
+    MixedRecipients(String),
+    Uncertain,
+    Close,
+}
+
+fn relay_delivery_status(reply: &RelayReply, alerted: bool) -> &'static str {
+    match (reply, alerted) {
+        (RelayReply::Accepted, true) => "relayed_after_alert",
+        (RelayReply::Accepted, false) => "relayed",
+        (RelayReply::Uncertain, _) => "relay_delivery_uncertain",
+        (RelayReply::MixedRecipients(_), _) => "relay_recipients_held",
+        (_, true) => "relay_failed_after_alert",
+        (_, false) => "relay_failed",
+    }
+}
+
+fn build_relay_reply(result: RelayResult, session_id: Uuid) -> (RelayReply, Bytes) {
+    match result {
+        RelayResult::Accepted => (
+            RelayReply::Accepted,
+            Bytes::from_static(b"250 2.0.0 OK\r\n"),
+        ),
         RelayResult::TempFail(msg) => {
             let msg = sanitize_downstream_reply_text(&msg);
-            let reply = format!("451 4.7.1 Downstream temporary failure: {msg}\r\n");
-            write_reply(stream, reply.as_bytes()).await;
-            false
+            let reply = format!("451 4.0.0 Downstream temporary failure: {msg}\r\n");
+            (RelayReply::Failed, Bytes::from(reply))
         }
         RelayResult::PermFail(msg) => {
             let msg = sanitize_downstream_reply_text(&msg);
-            let reply = format!("550 5.7.1 Downstream rejected: {msg}\r\n");
-            write_reply(stream, reply.as_bytes()).await;
-            false
+            let reply = format!("550 5.0.0 Downstream rejected: {msg}\r\n");
+            (RelayReply::Rejected, Bytes::from(reply))
         }
+        RelayResult::RecipientConflict(detail) => (
+            RelayReply::MixedRecipients(detail),
+            Bytes::from_static(b"451 4.3.0 Could not hold message for recipient review\r\n"),
+        ),
         RelayResult::ConnError(msg) => {
-            warn!(session_id = %session_id, "Downstream unreachable: {msg}");
-            write_reply(stream, b"421 4.7.0 Downstream unavailable, try later\r\n").await;
-            false
+            warn!(%session_id, "Downstream unavailable: {msg}");
+            (
+                RelayReply::Close,
+                Bytes::from_static(b"421 4.4.1 Downstream unavailable, try later\r\n"),
+            )
+        }
+        RelayResult::DeliveryUncertain(msg) => {
+            error!(%session_id, "Downstream delivery acknowledgement unavailable: {msg}");
+            (
+                RelayReply::Uncertain,
+                Bytes::from_static(b"451 4.4.2 Downstream delivery status uncertain\r\n"),
+            )
         }
     }
 }
 
-async fn enforce_outbound_dlp<S>(
+async fn relay_inline_message(
+    runtime: &SmtpRuntime<'_>,
+    session: &vigilyx_core::models::EmailSession,
+    response: &vigilyx_core::security::InlineVerdictResponse,
+    raw_eml: &[u8],
+    direction: MailDirection,
+    alerted: bool,
+    deadline: Instant,
+) -> FinalEmailDelivery {
+    let result = relay_for_direction(runtime, direction)
+        .relay_before(
+            session.mail_from.as_deref(),
+            &session.rcpt_to,
+            raw_eml,
+            Some(session.client_ip.as_str()),
+            deadline - SMTP_RELAY_COMPLETION_GRACE,
+        )
+        .await;
+    let (state, reply) = build_relay_reply(result, session.id);
+    let status = relay_delivery_status(&state, alerted);
+    let action = match &state {
+        RelayReply::Accepted => {
+            runtime.metrics.inc_accepted();
+            if alerted {
+                EmailReviewAction::Alert
+            } else if runtime.config.dlp.enabled {
+                EmailReviewAction::Allow
+            } else {
+                EmailReviewAction::Audit
+            }
+        }
+        RelayReply::Rejected => EmailReviewAction::Reject,
+        RelayReply::Failed | RelayReply::Close => EmailReviewAction::Tempfail,
+        RelayReply::MixedRecipients(_) | RelayReply::Uncertain => {
+            let reason = if let RelayReply::MixedRecipients(detail) = &state {
+                detail.as_str()
+            } else {
+                "Downstream delivery acknowledgement missing. Confirm delivery before releasing this original."
+            };
+            let request = vigilyx_db::security::quarantine::QuarantineStoreRequest {
+                session_id: &session.id,
+                verdict_id: response.verdict_id.as_ref(),
+                mail_from: session.mail_from.as_deref(),
+                rcpt_to: &session.rcpt_to,
+                subject: session.subject.as_deref(),
+                raw_eml,
+                threat_level: &response.threat_level.to_string(),
+                direction: &direction.to_string(),
+                reason: Some(reason),
+                client_ip: Some(&session.client_ip),
+            };
+            let saved = timeout_at(deadline - FINAL_EMAIL_REPLY_GRACE, async {
+                if state == RelayReply::Uncertain {
+                    runtime
+                        .db
+                        .quarantine_store_uncertain_delivery(&request)
+                        .await
+                } else {
+                    runtime
+                        .db
+                        .quarantine_store_recipient_hold(&request, reason)
+                        .await
+                }
+            })
+            .await;
+            match saved {
+                Ok(Ok(id)) => {
+                    runtime.metrics.inc_quarantined();
+                    return FinalEmailDelivery::quarantine(Some(id), status);
+                }
+                error => {
+                    error!(session_id = %session.id, ?error, "Could not take custody of downstream delivery");
+                    return FinalEmailDelivery {
+                        action: EmailReviewAction::Tempfail,
+                        delivery_status: if state == RelayReply::Uncertain {
+                            status
+                        } else {
+                            "quarantine_failed"
+                        },
+                        quarantine_id: None,
+                        reply,
+                        close: false,
+                    };
+                }
+            }
+        }
+    };
+    FinalEmailDelivery {
+        action,
+        delivery_status: status,
+        quarantine_id: None,
+        reply,
+        close: state == RelayReply::Close,
+    }
+}
+
+const FINAL_EMAIL_AUDIT_TIMEOUT: Duration = Duration::from_secs(1);
+const FINAL_EMAIL_REPLY_GRACE: Duration = Duration::from_millis(250);
+
+async fn audit_then_reply<S, F>(
     stream: &mut S,
+    delivery: &FinalEmailDelivery,
+    session_id: Uuid,
+    connection_deadline: Instant,
+    audit: F,
+) where
+    S: tokio::io::AsyncWrite + Unpin,
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    // Audit can never turn a known downstream acceptance or quarantine save
+    // into a retry. Keep time available to send the outcome on slow databases.
+    let now = Instant::now();
+    let audit_deadline =
+        (connection_deadline - FINAL_EMAIL_REPLY_GRACE).min(now + FINAL_EMAIL_AUDIT_TIMEOUT);
+    let audit_error = if now < audit_deadline {
+        match timeout_at(audit_deadline, audit).await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some("final audit timed out".into()),
+        }
+    } else {
+        Some("connection deadline left no time for final audit".into())
+    };
+    if let Some(error) = audit_error {
+        error!(
+            %session_id,
+            status = delivery.delivery_status,
+            %error,
+            "Final email audit incomplete; retaining SMTP delivery outcome"
+        );
+    }
+
+    write_reply(stream, &delivery.reply).await;
+    if delivery.close {
+        let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+    }
+}
+
+async fn enforce_outbound_dlp(
     runtime: &SmtpRuntime<'_>,
     session: &vigilyx_core::models::EmailSession,
     raw_eml: &[u8],
     dlp_result: &DlpInspection,
-) -> Option<OutboundDlpDecision>
-where
-    S: tokio::io::AsyncWrite + Unpin,
-{
+    verdict_id: Option<&Uuid>,
+) -> Option<OutboundDlpDecision> {
     let has_policy_match =
         !dlp_result.is_empty() && dlp_result.count_items_at_level(runtime.config.dlp.min_level) > 0;
     if outbound_dlp_scan_is_clean(dlp_result, runtime.config.dlp.min_level) {
@@ -300,24 +499,21 @@ where
         "DLP hit on outbound email: {reason}"
     );
 
-    match runtime.config.dlp.action {
-        DlpAction::Block => {
-            write_reply(
-                stream,
-                b"550 5.7.1 Message blocked: sensitive data detected\r\n",
-            )
-            .await;
-            Some(OutboundDlpDecision {
-                action: EmailReviewAction::Block,
-                terminate: true,
-                delivery_status: "blocked",
-                quarantine_id: None,
-            })
-        }
+    match dlp_action_for_coverage(
+        runtime.config.dlp.action,
+        dlp_result.complete,
+        has_policy_match,
+    ) {
+        DlpAction::Block => Some(OutboundDlpDecision::Final(FinalEmailDelivery::reply(
+            EmailReviewAction::Block,
+            "blocked",
+            b"550 5.7.1 Message blocked: sensitive data detected\r\n",
+        ))),
         DlpAction::Quarantine => {
             let quarantine_id = store_quarantine_id(
                 runtime.db,
                 &session.id,
+                verdict_id,
                 session.mail_from.as_deref(),
                 &session.rcpt_to,
                 session.subject.as_deref(),
@@ -328,43 +524,26 @@ where
                 Some(session.client_ip.as_str()),
             )
             .await;
-            if let Some(quarantine_id) = quarantine_id {
-                write_reply(stream, b"250 2.0.0 OK\r\n").await;
-                Some(OutboundDlpDecision {
-                    action: EmailReviewAction::Quarantine,
-                    terminate: true,
-                    delivery_status: "quarantined",
-                    quarantine_id: Some(quarantine_id),
-                })
-            } else {
-                warn!(session_id = %session.id, "DLP quarantine storage failed");
-                write_reply(stream, b"451 4.7.1 Quarantine storage unavailable\r\n").await;
-                Some(OutboundDlpDecision {
-                    action: EmailReviewAction::Tempfail,
-                    terminate: true,
-                    delivery_status: "quarantine_failed",
-                    quarantine_id: None,
-                })
-            }
+            Some(OutboundDlpDecision::Final(FinalEmailDelivery::quarantine(
+                quarantine_id,
+                "quarantined",
+            )))
         }
         DlpAction::AllowAndAlert => {
             warn!(
                 session_id = %session.id,
                 "DLP alert (allow_and_alert): {reason}"
             );
-            Some(OutboundDlpDecision {
-                action: EmailReviewAction::Alert,
-                terminate: false,
-                delivery_status: "alerted",
-                quarantine_id: None,
-            })
+            Some(OutboundDlpDecision::Alert)
         }
     }
 }
 
-fn outbound_dlp_scan_is_clean(inspection: &DlpInspection, min_level: u8) -> bool {
-    inspection.complete
-        && (inspection.is_empty() || inspection.count_items_at_level(min_level) == 0)
+fn dlp_action_for_coverage(action: DlpAction, complete: bool, has_policy_match: bool) -> DlpAction {
+    if !complete && (action == DlpAction::AllowAndAlert || !has_policy_match) {
+        return DlpAction::Quarantine;
+    }
+    action
 }
 
 /// SEC: TLS handshake hard deadline (F-3, CWE-400). An idle pre-handshake
@@ -467,9 +646,45 @@ fn release_global_connection_slot(active_connections: &AtomicUsize) {
     active_connections.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// Release connection quotas even when a task times out or is cancelled.
+struct ConnectionSlot {
+    active: Arc<AtomicUsize>,
+    per_ip: Arc<PerIpLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        release_global_connection_slot(&self.active);
+        self.per_ip.release(self.ip);
+    }
+}
+
+// Leave room to acknowledge or record the result of a bounded relay before the
+// outer connection task is cancelled.
+const SMTP_RELAY_COMPLETION_GRACE: Duration = Duration::from_secs(2);
+
+/// Tracks accepted sessions across both listeners during a maintenance restart.
+#[derive(Clone, Default)]
+pub struct SmtpDrain {
+    sessions: TaskTracker,
+    shutdown: CancellationToken,
+}
+
+impl SmtpDrain {
+    /// Call after joining the accept loops so no new session can enter the tracker.
+    pub async fn finish(&self) {
+        self.shutdown.cancel();
+        self.sessions.close();
+        self.sessions.wait().await;
+    }
+}
+
 /// SMTP (+ STARTTLS)
 #[allow(clippy::too_many_arguments)]
 pub async fn run_smtp_listener(
+    listener: TcpListener,
+    drain: SmtpDrain,
     config: Arc<MtaConfig>,
     engine: Arc<SecurityEngine>,
     relay: Arc<DownstreamRelay>,
@@ -480,15 +695,16 @@ pub async fn run_smtp_listener(
     tls_acceptor: Option<TlsAcceptor>,
     metrics: Arc<VerdictMetrics>,
     authentication: Arc<AuthenticationVerifier>,
+    audit: Arc<AuditOutbox>,
 ) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(&config.listen_smtp).await?;
-    info!(addr = %config.listen_smtp, "SMTP listener started");
+    info!(addr = %listener.local_addr()?, "SMTP listener started");
 
     loop {
         let (stream, addr) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 error!("Accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
@@ -516,37 +732,48 @@ pub async fn run_smtp_listener(
         let orl = Arc::clone(&outbound_relay);
         let d = Arc::clone(&db);
         let tls = tls_acceptor.clone();
-        let conn_counter = Arc::clone(&active_connections);
-        let ip_limiter = Arc::clone(&per_ip_limiter);
+        let slot = ConnectionSlot {
+            active: Arc::clone(&active_connections),
+            per_ip: Arc::clone(&per_ip_limiter),
+            ip: client_ip_addr,
+        };
+        let deadline = Instant::now() + Duration::from_secs(MAX_SESSION_SECS);
         let met = Arc::clone(&metrics);
         let auth = Arc::clone(&authentication);
+        let audit = Arc::clone(&audit);
 
-        tokio::spawn(async move {
+        let shutdown = drain.shutdown.clone();
+        drain.sessions.spawn(async move {
+            let _slot = slot;
             let client_ip = addr.ip().to_string();
             let client_port = addr.port();
             info!(client_ip = %client_ip, "New SMTP connection");
 
-            let result = handle_smtp_connection(
-                stream,
-                client_ip,
-                client_port,
-                cfg,
-                eng,
-                rl,
-                orl,
-                d,
-                tls,
-                met,
-                auth,
+            match timeout_at(
+                deadline,
+                handle_smtp_connection(
+                    stream,
+                    client_ip,
+                    client_port,
+                    cfg,
+                    eng,
+                    rl,
+                    orl,
+                    d,
+                    tls,
+                    met,
+                    auth,
+                    audit,
+                    shutdown,
+                    deadline,
+                ),
             )
-            .await;
-
-            if let Err(e) = result {
-                error!(error = %e, "SMTP connection error");
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => error!(%error, "SMTP connection error"),
+                Err(_) => warn!(addr = %addr, "SMTP connection lifetime expired"),
             }
-
-            release_global_connection_slot(&conn_counter);
-            ip_limiter.release(client_ip_addr);
         });
     }
 }
@@ -554,6 +781,8 @@ pub async fn run_smtp_listener(
 /// SMTPS (TLS, 465)
 #[allow(clippy::too_many_arguments)]
 pub async fn run_smtps_listener(
+    listener: TcpListener,
+    drain: SmtpDrain,
     config: Arc<MtaConfig>,
     engine: Arc<SecurityEngine>,
     relay: Arc<DownstreamRelay>,
@@ -564,18 +793,16 @@ pub async fn run_smtps_listener(
     tls_acceptor: TlsAcceptor,
     metrics: Arc<VerdictMetrics>,
     authentication: Arc<AuthenticationVerifier>,
+    audit: Arc<AuditOutbox>,
 ) -> anyhow::Result<()> {
-    let addr = config
-        .listen_smtps
-        .ok_or_else(|| anyhow::anyhow!("SMTPS listen address not configured"))?;
-    let listener = TcpListener::bind(addr).await?;
-    info!(addr = %addr, "SMTPS (implicit TLS) listener started");
+    info!(addr = %listener.local_addr()?, "SMTPS (implicit TLS) listener started");
 
     loop {
         let (stream, peer_addr) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 error!("Accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
@@ -602,45 +829,59 @@ pub async fn run_smtps_listener(
         let orl = Arc::clone(&outbound_relay);
         let d = Arc::clone(&db);
         let acceptor = tls_acceptor.clone();
-        let conn_counter = Arc::clone(&active_connections);
-        let ip_limiter = Arc::clone(&per_ip_limiter);
+        let slot = ConnectionSlot {
+            active: Arc::clone(&active_connections),
+            per_ip: Arc::clone(&per_ip_limiter),
+            ip: client_ip_addr,
+        };
+        let deadline = Instant::now() + Duration::from_secs(MAX_SESSION_SECS);
         let met = Arc::clone(&metrics);
         let auth = Arc::clone(&authentication);
+        let audit = Arc::clone(&audit);
 
-        tokio::spawn(async move {
-            let client_ip = peer_addr.ip().to_string();
-            let client_port = peer_addr.port();
+        let shutdown = drain.shutdown.clone();
+        drain.sessions.spawn(async move {
+            let _slot = slot;
+            let connection = async {
+                let client_ip = peer_addr.ip().to_string();
+                let client_port = peer_addr.port();
 
-            // TLS:
-            let server_ip = stream
-                .local_addr()
-                .map(|a| a.ip().to_string())
-                .unwrap_or_else(|_| "0.0.0.0".into());
-            let server_port = stream.local_addr().map(|a| a.port()).unwrap_or(465);
-            if let Some(tls_stream) = accept_tls_with_timeout(&acceptor, stream, &client_ip).await {
-                let mut tls_stream = tokio::io::BufStream::new(tls_stream);
-                let runtime = SmtpRuntime {
-                    config: cfg.as_ref(),
-                    authentication: auth.as_ref(),
-                    engine: eng.as_ref(),
-                    relay: rl.as_ref(),
-                    outbound_relay: orl.as_ref(),
-                    db: d.as_ref(),
-                    metrics: met.as_ref(),
-                };
-                let mut conn = SmtpConnection::new(
-                    client_ip,
-                    client_port,
-                    server_ip,
-                    server_port,
-                    cfg.clone(),
-                    true,
-                );
-                let _ = drive_connection(&mut tls_stream, &mut conn, false, &runtime).await;
+                // TLS:
+                let server_ip = stream
+                    .local_addr()
+                    .map(|a| a.ip().to_string())
+                    .unwrap_or_else(|_| "0.0.0.0".into());
+                let server_port = stream.local_addr().map(|a| a.port()).unwrap_or(465);
+                if let Some(tls_stream) =
+                    accept_tls_with_timeout(&acceptor, stream, &client_ip).await
+                {
+                    let mut tls_stream = tokio::io::BufStream::new(tls_stream);
+                    let runtime = SmtpRuntime {
+                        shutdown: &shutdown,
+                        config: cfg.as_ref(),
+                        authentication: auth.as_ref(),
+                        audit: audit.as_ref(),
+                        engine: eng.as_ref(),
+                        relay: rl.as_ref(),
+                        outbound_relay: orl.as_ref(),
+                        db: d.as_ref(),
+                        metrics: met.as_ref(),
+                    };
+                    let mut conn = SmtpConnection::new(
+                        client_ip,
+                        client_port,
+                        server_ip,
+                        server_port,
+                        cfg.clone(),
+                        true,
+                    )
+                    .with_session_deadline(deadline);
+                    let _ = drive_connection(&mut tls_stream, &mut conn, false, &runtime).await;
+                }
+            };
+            if timeout_at(deadline, connection).await.is_err() {
+                warn!(addr = %peer_addr, "SMTPS connection lifetime expired");
             }
-
-            release_global_connection_slot(&conn_counter);
-            ip_limiter.release(client_ip_addr);
         });
     }
 }
@@ -659,6 +900,9 @@ async fn handle_smtp_connection(
     tls_acceptor: Option<TlsAcceptor>,
     metrics: Arc<VerdictMetrics>,
     authentication: Arc<AuthenticationVerifier>,
+    audit: Arc<AuditOutbox>,
+    shutdown: CancellationToken,
+    deadline: Instant,
 ) -> anyhow::Result<()> {
     let mut stream = tokio::io::BufStream::new(stream);
     let server_ip = stream
@@ -672,8 +916,10 @@ async fn handle_smtp_connection(
         .map(|a| a.port())
         .unwrap_or(25);
     let runtime = SmtpRuntime {
+        shutdown: &shutdown,
         config: config.as_ref(),
         authentication: authentication.as_ref(),
+        audit: audit.as_ref(),
         engine: engine.as_ref(),
         relay: relay.as_ref(),
         outbound_relay: outbound_relay.as_ref(),
@@ -688,7 +934,8 @@ async fn handle_smtp_connection(
         server_port,
         config.clone(),
         false,
-    );
+    )
+    .with_session_deadline(deadline);
 
     match drive_connection(&mut stream, &mut conn, false, &runtime).await {
         ConnectionOutcome::Closed => {}
@@ -707,7 +954,8 @@ async fn handle_smtp_connection(
                         server_port,
                         config.clone(),
                         true,
-                    );
+                    )
+                    .with_session_deadline(deadline);
                     let _ = drive_connection(&mut tls_stream, &mut tls_conn, true, &runtime).await;
                 }
             } else {
@@ -730,49 +978,47 @@ where
 {
     let mut skip_banner = skip_banner;
     loop {
-        let results = conn.handle(stream, skip_banner).await;
+        let results = conn
+            .handle_until_shutdown(stream, skip_banner, runtime.shutdown)
+            .await;
         skip_banner = true;
 
         if results.is_empty() {
             return ConnectionOutcome::Closed;
         }
 
-        let needs_starttls = results
-            .iter()
-            .any(|result| matches!(result, HandleResult::StartTls));
-        let should_close = results
-            .iter()
-            .any(|result| matches!(result, HandleResult::Closed | HandleResult::Error(_)));
-
-        process_results(results, stream, runtime).await;
-
-        if needs_starttls {
-            return ConnectionOutcome::StartTls;
-        }
-
-        if should_close {
-            return ConnectionOutcome::Closed;
+        if let Some(outcome) =
+            process_results(results, stream, runtime, conn.session_deadline()).await
+        {
+            return outcome;
         }
     }
 }
 
 /// : inline SMTP
-async fn process_results<S>(results: Vec<HandleResult>, stream: &mut S, runtime: &SmtpRuntime<'_>)
+async fn process_results<S>(
+    results: Vec<HandleResult>,
+    stream: &mut S,
+    runtime: &SmtpRuntime<'_>,
+    deadline: Instant,
+) -> Option<ConnectionOutcome>
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
     for result in results {
         match result {
-            HandleResult::Email(session, raw_eml) => {
+            HandleResult::Email(session, received) => {
+                let ReceivedMessage { data, permits } = received;
                 let mut session = *session; // unbox
                 // Establish the identity boundary before any engine module or
                 // relay sees the message. Incoming Authentication-Results,
                 // ARC variants, and their folded continuations are removed;
                 // the engine receives only this MTA-owned result.
-                let raw_eml = runtime
+                let data = runtime
                     .authentication
-                    .stamp(&mut session, raw_eml, &runtime.config.hostname)
+                    .stamp(&mut session, data, &runtime.config.hostname)
                     .await;
+                let raw_eml = Bytes::from_owner(ReceivedMessage { data, permits });
                 let session_id = session.id;
                 let mail_from = session.mail_from.clone();
                 let rcpt_to = session.rcpt_to.clone();
@@ -825,14 +1071,26 @@ where
                     "Email received"
                 );
 
-                let review_session = session.clone();
+                let review_session = Arc::new(session);
 
                 // Establish one durable DATA-level audit row before inline
                 // analysis or downstream delivery. The later upsert carries
                 // the final DLP/relay disposition, while this initial row
                 // guarantees that a crash cannot turn a DATA event into an
                 // invisible message.
-                if let Err(error) = persist_mta_email_review(
+                let slot = match runtime
+                    .audit
+                    .reserve(session_id, review_session.started_at)
+                    .await
+                {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        error!(%session_id, %error, "MTA final audit reservation unavailable");
+                        write_reply(stream, b"451 4.7.1 Audit storage unavailable\r\n").await;
+                        continue;
+                    }
+                };
+                let pending = build_mta_email_review(
                     runtime,
                     &review_session,
                     audit_direction,
@@ -841,29 +1099,52 @@ where
                     EmailReviewAction::Audit,
                     "mta_audit_pending",
                     None,
-                )
-                .await
-                {
+                    None,
+                );
+                if let Err(error) = runtime.db.begin_mta_email_audit(&pending.review).await {
                     error!(
                         session_id = %session_id,
                         %error,
                         "Failed to create MTA DATA audit row; returning temporary failure"
                     );
+                    let status = Outcome::new(
+                        EmailReviewAction::Tempfail,
+                        "audit_storage_unavailable",
+                        None,
+                    );
+                    if let Err(error) = slot.record(&status).await {
+                        error!(%session_id, %error, "Failed to journal initial MTA audit failure");
+                    }
                     write_reply(stream, b"451 4.7.1 Audit storage unavailable\r\n").await;
                     continue;
                 }
 
                 let timeout =
                     std::time::Duration::from_secs(runtime.config.inline_timeout_secs as u64);
-                let response = runtime
-                    .engine
-                    .submit_inline(
-                        session,
-                        timeout,
-                        runtime.config.quarantine_threshold,
-                        runtime.config.reject_threshold,
-                    )
-                    .await;
+                let inline_verdict = runtime.engine.submit_inline(
+                    Arc::clone(&review_session),
+                    raw_eml.clone(),
+                    timeout,
+                    runtime.config.quarantine_threshold,
+                    runtime.config.reject_threshold,
+                );
+                // Both inspections read the same immutable message and keep their
+                // own admission limits and deadlines. Even a threat rejection must
+                // retain independent evidence of a sensitive-data hit.
+                let inspect_dlp = async {
+                    if runtime.config.dlp.enabled {
+                        Some(
+                            run_message_dlp_scan_bounded(
+                                Arc::clone(&review_session),
+                                raw_eml.clone(),
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let (response, dlp_inspection) = tokio::join!(inline_verdict, inspect_dlp);
 
                 info!(
                     session_id = %session_id,
@@ -873,231 +1154,303 @@ where
                     "Inline verdict: {}", response.summary
                 );
 
-                // Run the shared outbound DLP pass once after the inline
-                // verdict, regardless of whether the threat verdict itself
-                // already quarantined/rejected the message. The review table
-                // must distinguish "DLP clean" from "not scanned" for every
-                // outbound message, and a threat verdict must not hide a
-                // separate sensitive-data hit.
-                let dlp_inspection = if runtime.config.dlp.enabled {
-                    Some(run_dlp_scan_bounded(&review_session).await)
+                // Store the bounded inspection metadata before relay or quarantine.
+                // Once external work finishes, only a small actual outcome remains
+                // to be committed to the preallocated local receipt.
+                let mut report = build_mta_email_review(
+                    runtime,
+                    &review_session,
+                    audit_direction,
+                    audit_class,
+                    dlp_inspection.as_ref(),
+                    EmailReviewAction::Audit,
+                    "mta_delivery_unconfirmed",
+                    None,
+                    response.verdict_id,
+                );
+                let prepared = slot.prepare(&report).await;
+                let delivery = if let Err(error) = prepared {
+                    error!(%session_id, %error, "Unable to prepare durable MTA final audit");
+                    FinalEmailDelivery::reply(
+                        EmailReviewAction::Tempfail,
+                        "audit_storage_unavailable",
+                        b"451 4.7.1 Audit storage unavailable\r\n",
+                    )
                 } else {
-                    None
-                };
-
-                match delivery_plan(
-                    &response.disposition,
-                    direction,
-                    runtime.config.fail_open,
-                    runtime.config.dlp.enabled,
-                ) {
-                    DeliveryPlan::Relay {
-                        relay_direction,
-                        enforce_outbound_dlp: should_enforce_outbound_dlp,
-                    } => {
-                        let fail_open_relay =
-                            matches!(response.disposition, VerdictDisposition::Tempfail);
-                        if fail_open_relay {
-                            warn!(
-                                session_id = %session_id,
-                                "Inline verdict unavailable and MTA_FAIL_OPEN=true, relaying downstream"
-                            );
-                        }
-
-                        let dlp_decision = if should_enforce_outbound_dlp {
-                            match dlp_inspection.as_ref() {
-                                Some(inspection) => {
-                                    enforce_outbound_dlp(
-                                        stream,
-                                        runtime,
-                                        &review_session,
-                                        &raw_eml,
-                                        inspection,
-                                    )
-                                    .await
+                    match delivery_plan(
+                        &response.disposition,
+                        direction,
+                        runtime.config.dlp.enabled,
+                    ) {
+                        DeliveryPlan::Relay {
+                            relay_direction,
+                            enforce_outbound_dlp: should_enforce_outbound_dlp,
+                        } => {
+                            let dlp_decision = if should_enforce_outbound_dlp {
+                                match dlp_inspection.as_ref() {
+                                    Some(inspection) => {
+                                        enforce_outbound_dlp(
+                                            runtime,
+                                            &review_session,
+                                            &raw_eml,
+                                            inspection,
+                                            response.verdict_id.as_ref(),
+                                        )
+                                        .await
+                                    }
+                                    None => None,
                                 }
-                                None => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(decision) = dlp_decision.as_ref().filter(|d| d.terminate) {
-                            let _ = persist_mta_email_review(
-                                runtime,
-                                &review_session,
-                                audit_direction,
-                                audit_class,
-                                dlp_inspection.as_ref(),
-                                decision.action,
-                                decision.delivery_status,
-                                decision.quarantine_id.clone(),
-                            )
-                            .await;
-                            continue;
-                        }
-
-                        let relayed = relay_and_reply(
-                            stream,
-                            relay_for_direction(runtime, relay_direction),
-                            mail_from.as_deref(),
-                            &rcpt_to,
-                            &raw_eml,
-                            Some(client_ip.as_str()),
-                            session_id,
-                        )
-                        .await;
-                        if fail_open_relay {
-                            runtime.metrics.inc_timeout_failopen();
-                        } else if relayed {
-                            runtime.metrics.inc_accepted();
-                        }
-                        {
-                            let (action, status, quarantine_id) = match dlp_decision.as_ref() {
-                                Some(decision) => (
-                                    decision.action,
-                                    if relayed {
-                                        "relayed_after_alert"
-                                    } else {
-                                        "relay_failed_after_alert"
-                                    },
-                                    decision.quarantine_id.clone(),
-                                ),
-                                None if runtime.config.dlp.enabled => (
-                                    EmailReviewAction::Allow,
-                                    if relayed { "relayed" } else { "relay_failed" },
-                                    None,
-                                ),
-                                None => (EmailReviewAction::Audit, "dlp_disabled", None),
+                            } else {
+                                None
                             };
-                            let _ = persist_mta_email_review(
-                                runtime,
-                                &review_session,
-                                audit_direction,
-                                audit_class,
-                                dlp_inspection.as_ref(),
-                                action,
-                                status,
-                                quarantine_id,
-                            )
-                            .await;
+                            if let Some(OutboundDlpDecision::Final(delivery)) = dlp_decision {
+                                delivery
+                            } else {
+                                relay_inline_message(
+                                    runtime,
+                                    &review_session,
+                                    &response,
+                                    &raw_eml,
+                                    relay_direction,
+                                    matches!(dlp_decision, Some(OutboundDlpDecision::Alert)),
+                                    deadline,
+                                )
+                                .await
+                            }
                         }
-                    }
-                    DeliveryPlan::TempfailReply => {
-                        warn!(
-                            session_id = %session_id,
-                            "Inline verdict unavailable and MTA_FAIL_OPEN=false, deferring delivery"
-                        );
-                        write_reply(stream, b"451 4.7.1 Security engine temporary failure\r\n")
-                            .await;
-                        {
-                            let _ = persist_mta_email_review(
-                                runtime,
-                                &review_session,
-                                audit_direction,
-                                audit_class,
-                                dlp_inspection.as_ref(),
+                        DeliveryPlan::TempfailReply => {
+                            warn!(%session_id, "Inline verdict unavailable, deferring delivery");
+                            FinalEmailDelivery::reply(
                                 EmailReviewAction::Tempfail,
                                 "engine_tempfail",
-                                None,
+                                b"451 4.7.1 Security engine temporary failure\r\n",
+                            )
+                        }
+                        DeliveryPlan::Quarantine => {
+                            let quarantine_id = store_quarantine_id(
+                                runtime.db,
+                                &session_id,
+                                response.verdict_id.as_ref(),
+                                mail_from.as_deref(),
+                                &rcpt_to,
+                                subject.as_deref(),
+                                &raw_eml,
+                                &response.threat_level.to_string(),
+                                &direction.to_string(),
+                                &response.summary,
+                                Some(client_ip.as_str()),
                             )
                             .await;
-                        }
-                        continue;
-                    }
-                    DeliveryPlan::Quarantine => {
-                        // Quarantine -> 250,
-                        let quarantine_id = store_quarantine_id(
-                            runtime.db,
-                            &session_id,
-                            mail_from.as_deref(),
-                            &rcpt_to,
-                            subject.as_deref(),
-                            &raw_eml,
-                            &response.threat_level.to_string(),
-                            &direction.to_string(),
-                            &response.summary,
-                            Some(client_ip.as_str()),
-                        )
-                        .await;
-                        if let Some(quarantine_id) = quarantine_id {
-                            runtime.metrics.inc_quarantined();
-                            write_reply(stream, b"250 2.0.0 OK\r\n").await;
-                            {
-                                let _ = persist_mta_email_review(
-                                    runtime,
-                                    &review_session,
-                                    audit_direction,
-                                    audit_class,
-                                    dlp_inspection.as_ref(),
-                                    EmailReviewAction::Quarantine,
-                                    "engine_quarantined",
-                                    Some(quarantine_id),
-                                )
-                                .await;
+                            if quarantine_id.is_some() {
+                                runtime.metrics.inc_quarantined();
                             }
-                        } else {
-                            warn!(
-                                session_id = %session_id,
-                                "Quarantine storage failed, returning temporary failure to avoid silent loss"
-                            );
-                            write_reply(stream, b"451 4.7.1 Quarantine storage unavailable\r\n")
-                                .await;
-                            {
-                                let _ = persist_mta_email_review(
-                                    runtime,
-                                    &review_session,
-                                    audit_direction,
-                                    audit_class,
-                                    dlp_inspection.as_ref(),
-                                    EmailReviewAction::Tempfail,
-                                    "quarantine_failed",
-                                    None,
-                                )
-                                .await;
+                            FinalEmailDelivery::quarantine(quarantine_id, "engine_quarantined")
+                        }
+                        DeliveryPlan::Reject => {
+                            let VerdictDisposition::Reject { reason } = &response.disposition
+                            else {
+                                unreachable!("delivery plan guaranteed reject disposition");
+                            };
+                            runtime.metrics.inc_rejected();
+                            FinalEmailDelivery {
+                                action: EmailReviewAction::Reject,
+                                delivery_status: "engine_rejected",
+                                quarantine_id: None,
+                                reply: Bytes::from(format!("550 5.7.1 {reason}\r\n")),
+                                close: false,
                             }
                         }
                     }
-                    DeliveryPlan::Reject => {
-                        // Reject -> 550
-                        let reason = match &response.disposition {
-                            VerdictDisposition::Reject { reason } => reason,
-                            _ => unreachable!("delivery plan guaranteed reject disposition"),
-                        };
-                        runtime.metrics.inc_rejected();
-                        let reply = format!("550 5.7.1 {reason}\r\n");
-                        write_reply(stream, reply.as_bytes()).await;
-                        {
-                            let _ = persist_mta_email_review(
-                                runtime,
-                                &review_session,
-                                audit_direction,
-                                audit_class,
-                                dlp_inspection.as_ref(),
-                                EmailReviewAction::Reject,
-                                "engine_rejected",
-                                None,
-                            )
-                            .await;
-                        }
-                    }
+                };
+                let outcome = Outcome::new(
+                    delivery.action,
+                    delivery.delivery_status,
+                    delivery.quarantine_id.clone(),
+                );
+                // Keep the caller's actual SMTP result even if the disk fails at
+                // this exact boundary. A direct PG write is still possible. If
+                // both stores fail, recovery labels only this owned pending row
+                // unconfirmed and never infers delivery from the verdict.
+                if let Err(error) = slot.record(&outcome).await {
+                    error!(%session_id, %error, status = delivery.delivery_status, "MTA disposition journal write failed");
+                }
+                report.finish(&outcome);
+                audit_then_reply(stream, &delivery, session_id, deadline, async {
+                    report
+                        .persist(runtime.db)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    slot.complete();
+                    Ok(())
+                })
+                .await;
+                if delivery.close {
+                    return Some(ConnectionOutcome::Closed);
                 }
             }
-            HandleResult::Closed => {}
+            HandleResult::Closed => return Some(ConnectionOutcome::Closed),
+            HandleResult::MemoryTempfail => {
+                write_reply(
+                    stream,
+                    b"452 4.3.1 Message processing capacity temporarily unavailable\r\n",
+                )
+                .await;
+            }
             HandleResult::SecurityTempfail(reason) => {
                 warn!("SMTP message could not be safely inspected: {reason}");
                 write_reply(stream, SECURITY_INSPECTION_TEMPFAIL_REPLY).await;
             }
             HandleResult::Error(error) => {
                 warn!("SMTP connection handler reported error: {error}");
+                return Some(ConnectionOutcome::Closed);
             }
-            HandleResult::StartTls => {}
+            HandleResult::StartTls => return Some(ConnectionOutcome::StartTls),
         }
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_dlp_cannot_relay_or_claim_a_match_that_was_not_found() {
+        assert_eq!(
+            dlp_action_for_coverage(DlpAction::AllowAndAlert, false, true),
+            DlpAction::Quarantine
+        );
+        assert_eq!(
+            dlp_action_for_coverage(DlpAction::Block, false, false),
+            DlpAction::Quarantine
+        );
+        assert_eq!(
+            dlp_action_for_coverage(DlpAction::Block, false, true),
+            DlpAction::Block
+        );
+        assert_eq!(
+            dlp_action_for_coverage(DlpAction::AllowAndAlert, true, true),
+            DlpAction::AllowAndAlert
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_421_flushes_and_closes_before_further_smtp_commands() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client, stream) = tokio::io::duplex(256);
+        let mut stream = tokio::io::BufStream::new(stream);
+        let id = Uuid::new_v4();
+        let (status, reply) = build_relay_reply(RelayResult::ConnError("421 closing".into()), id);
+        assert_eq!(status, RelayReply::Close);
+        let delivery = FinalEmailDelivery {
+            action: EmailReviewAction::Audit,
+            delivery_status: "relay_failed",
+            quarantine_id: None,
+            reply,
+            close: true,
+        };
+        audit_then_reply(
+            &mut stream,
+            &delivery,
+            id,
+            Instant::now() + Duration::from_secs(5),
+            async { Ok(()) },
+        )
+        .await;
+
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"421 4.4.1 Downstream unavailable, try later\r\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_smtp_response_waits_until_the_audit_attempt_finishes() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client, mut stream) = tokio::io::duplex(256);
+        let (entered, confirm_entered) = tokio::sync::oneshot::channel();
+        let (finish, confirm_finish) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let delivery = FinalEmailDelivery::reply(
+                EmailReviewAction::Tempfail,
+                "engine_tempfail",
+                b"451 4.7.1 Security engine temporary failure\r\n",
+            );
+            audit_then_reply(
+                &mut stream,
+                &delivery,
+                Uuid::new_v4(),
+                Instant::now() + Duration::from_secs(5),
+                async {
+                    entered.send(()).unwrap();
+                    confirm_finish.await.unwrap();
+                    Ok(())
+                },
+            )
+            .await;
+        });
+
+        confirm_entered.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), client.read_u8())
+                .await
+                .is_err()
+        );
+        finish.send(()).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(reply, b"451 4.7.1 Security engine temporary failure\r\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_audit_failure_preserves_an_already_accepted_delivery_reply() {
+        use tokio::io::AsyncReadExt;
+
+        for wait_forever in [false, true] {
+            let (mut client, mut stream) = tokio::io::duplex(256);
+            let delivery =
+                FinalEmailDelivery::reply(EmailReviewAction::Allow, "relayed", b"250 2.0.0 OK\r\n");
+            let start = Instant::now();
+            audit_then_reply(
+                &mut stream,
+                &delivery,
+                Uuid::new_v4(),
+                start + Duration::from_secs(5),
+                async {
+                    if wait_forever {
+                        std::future::pending::<()>().await;
+                    }
+                    Err("simulated final audit error".into())
+                },
+            )
+            .await;
+            if wait_forever {
+                assert_eq!(start.elapsed(), FINAL_EMAIL_AUDIT_TIMEOUT);
+            }
+            drop(stream);
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"250 2.0.0 OK\r\n");
+        }
+    }
+
+    #[test]
+    fn relay_audit_status_distinguishes_acceptance_failure_and_uncertainty() {
+        assert_eq!(
+            relay_delivery_status(&RelayReply::Accepted, false),
+            "relayed"
+        );
+        assert_eq!(
+            relay_delivery_status(&RelayReply::Close, false),
+            "relay_failed"
+        );
+        assert_eq!(
+            relay_delivery_status(&RelayReply::Uncertain, true),
+            "relay_delivery_uncertain"
+        );
+    }
 
     fn clean_dlp_inspection() -> DlpInspection {
         DlpInspection {
@@ -1550,12 +1903,7 @@ mod tests {
 
     #[test]
     fn test_delivery_plan_accept_inbound_relays_without_dlp() {
-        let plan = delivery_plan(
-            &VerdictDisposition::Accept,
-            MailDirection::Inbound,
-            false,
-            true,
-        );
+        let plan = delivery_plan(&VerdictDisposition::Accept, MailDirection::Inbound, true);
         assert_eq!(
             plan,
             DeliveryPlan::Relay {
@@ -1567,12 +1915,7 @@ mod tests {
 
     #[test]
     fn test_delivery_plan_accept_outbound_relays_with_dlp_when_enabled() {
-        let plan = delivery_plan(
-            &VerdictDisposition::Accept,
-            MailDirection::Outbound,
-            false,
-            true,
-        );
+        let plan = delivery_plan(&VerdictDisposition::Accept, MailDirection::Outbound, true);
         assert_eq!(
             plan,
             DeliveryPlan::Relay {
@@ -1584,12 +1927,7 @@ mod tests {
 
     #[test]
     fn test_delivery_plan_internal_never_requests_outbound_dlp() {
-        let plan = delivery_plan(
-            &VerdictDisposition::Accept,
-            MailDirection::Internal,
-            false,
-            true,
-        );
+        let plan = delivery_plan(&VerdictDisposition::Accept, MailDirection::Internal, true);
         assert_eq!(
             plan,
             DeliveryPlan::Relay {
@@ -1601,74 +1939,13 @@ mod tests {
 
     #[test]
     fn test_delivery_plan_tempfail_fail_closed_returns_451() {
-        let plan = delivery_plan(
-            &VerdictDisposition::Tempfail,
-            MailDirection::Outbound,
-            false,
-            true,
-        );
+        let plan = delivery_plan(&VerdictDisposition::Tempfail, MailDirection::Outbound, true);
         assert_eq!(plan, DeliveryPlan::TempfailReply);
     }
 
     #[test]
-    fn test_delivery_plan_tempfail_fail_open_reuses_outbound_path_and_dlp() {
-        let plan = delivery_plan(
-            &VerdictDisposition::Tempfail,
-            MailDirection::Outbound,
-            true,
-            true,
-        );
-        assert_eq!(
-            plan,
-            DeliveryPlan::Relay {
-                relay_direction: MailDirection::Outbound,
-                enforce_outbound_dlp: true,
-            }
-        );
-    }
-
-    #[test]
-    fn test_delivery_plan_tempfail_fail_open_internal_relays_without_dlp() {
-        let plan = delivery_plan(
-            &VerdictDisposition::Tempfail,
-            MailDirection::Internal,
-            true,
-            true,
-        );
-        assert_eq!(
-            plan,
-            DeliveryPlan::Relay {
-                relay_direction: MailDirection::Internal,
-                enforce_outbound_dlp: false,
-            }
-        );
-    }
-
-    #[test]
-    fn test_delivery_plan_tempfail_fail_open_inbound_relays_without_dlp() {
-        let plan = delivery_plan(
-            &VerdictDisposition::Tempfail,
-            MailDirection::Inbound,
-            true,
-            true,
-        );
-        assert_eq!(
-            plan,
-            DeliveryPlan::Relay {
-                relay_direction: MailDirection::Inbound,
-                enforce_outbound_dlp: false,
-            }
-        );
-    }
-
-    #[test]
     fn test_delivery_plan_outbound_skips_dlp_when_disabled() {
-        let plan = delivery_plan(
-            &VerdictDisposition::Accept,
-            MailDirection::Outbound,
-            false,
-            false,
-        );
+        let plan = delivery_plan(&VerdictDisposition::Accept, MailDirection::Outbound, false);
         assert_eq!(
             plan,
             DeliveryPlan::Relay {
@@ -1684,7 +1961,6 @@ mod tests {
             &VerdictDisposition::Quarantine,
             MailDirection::Outbound,
             true,
-            true,
         );
         assert_eq!(plan, DeliveryPlan::Quarantine);
     }
@@ -1696,7 +1972,6 @@ mod tests {
                 reason: "blocked".into(),
             },
             MailDirection::Outbound,
-            true,
             true,
         );
         assert_eq!(plan, DeliveryPlan::Reject);

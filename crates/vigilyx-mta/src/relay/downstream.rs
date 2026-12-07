@@ -1,15 +1,21 @@
-//! MTA
-//!
-//! lettre SmtpTransport MTA.
-//! EML (,).
+//! Downstream SMTP relay with bounded concurrency and a transaction deadline.
 
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::Utc;
+use lettre::Address;
 use lettre::address::Envelope;
-use lettre::transport::smtp::client::{Tls, TlsParameters};
-use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
-use tracing::{error, info, warn};
+use lettre::transport::smtp::Error as SmtpError;
+use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParameters};
+use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
+use lettre::transport::smtp::response::Response;
+use rustls::pki_types::pem::{SectionKind, from_buf};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
+use tracing::{info, warn};
 use uuid::Uuid;
 #[allow(unused_imports)]
 use vigilyx_core::{
@@ -20,15 +26,23 @@ use vigilyx_core::{
 use crate::config::DownstreamConfig;
 use crate::envelope::is_valid_envelope_address;
 
-/// MTA
+const MAX_ACTIVE_DOWNSTREAM_RELAYS: usize = 16;
+const RELAY_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_BODY_CHUNK_BYTES: usize = 16 * 1024;
+// Inbound and outbound downstream targets share the same socket budget.
+static DOWNSTREAM_RELAY_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_ACTIVE_DOWNSTREAM_RELAYS)));
+
 pub struct DownstreamRelay {
-    transport: AsyncSmtpTransport<Tokio1Executor>,
-    config: DownstreamConfig,
+    connect_addrs: Vec<SocketAddr>,
+    tls: Option<TlsParameters>,
+    timeout: Duration,
+    slots: Arc<Semaphore>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PinnedRelayTarget {
-    connect_addr: std::net::SocketAddr,
+    connect_addrs: Vec<SocketAddr>,
     tls_host: String,
 }
 
@@ -49,30 +63,55 @@ fn resolve_relay_tls_host(host: &str) -> anyhow::Result<String> {
 }
 
 fn resolve_relay_target(config: &DownstreamConfig) -> anyhow::Result<PinnedRelayTarget> {
-    let connect_addr = resolve_mail_relay_host(
+    let connect_addrs = resolve_mail_relay_host(
         &config.host,
         config.port,
         DEFAULT_BLOCKED_MAIL_RELAY_HOSTNAMES,
     )
-    .map_err(|e| anyhow::anyhow!("SEC: 下游地址校验失败: {e}"))?
-    .into_iter()
-    .next()
-    .ok_or_else(|| anyhow::anyhow!("SEC: 下游地址校验失败: relay resolved to no addresses"))?;
+    .map_err(|e| anyhow::anyhow!("SEC: 下游地址校验失败: {e}"))?;
 
     Ok(PinnedRelayTarget {
-        connect_addr,
+        connect_addrs,
         tls_host: resolve_relay_tls_host(&config.host)?,
     })
 }
 
+fn build_relay_tls(host: String, additional_roots: &str) -> anyhow::Result<TlsParameters> {
+    let mut builder = TlsParameters::builder(host);
+    if !additional_roots.is_empty() {
+        let mut input = additional_roots.as_bytes();
+        let mut found = false;
+        while let Some((kind, der)) =
+            from_buf(&mut input).map_err(|_| anyhow::anyhow!("Invalid PEM in MTA_RELAY_CA_PEM"))?
+        {
+            anyhow::ensure!(
+                kind == SectionKind::Certificate,
+                "MTA_RELAY_CA_PEM accepts only public certificates"
+            );
+            let cert = Certificate::from_der(der)
+                .map_err(|_| anyhow::anyhow!("Invalid X.509 certificate in MTA_RELAY_CA_PEM"))?;
+            builder = builder.add_root_certificate(cert);
+            found = true;
+        }
+        anyhow::ensure!(found, "MTA_RELAY_CA_PEM contains no certificates");
+    }
+    Ok(builder.build()?)
+}
+
+#[derive(Debug)]
 pub enum RelayResult {
     Accepted,
     /// (4xx)
     TempFail(String),
     /// (5xx)
     PermFail(String),
+    /// At least one, but not all, RCPT commands permanently failed. No DATA
+    /// was sent. Includes each RCPT reply code in original envelope order.
+    RecipientConflict(String),
 
     ConnError(String),
+    /// Message bytes may have reached the receiver without a definitive final response.
+    DeliveryUncertain(String),
 }
 
 impl DownstreamRelay {
@@ -96,39 +135,31 @@ impl DownstreamRelay {
             );
         }
 
-        let addr = target.connect_addr.to_string();
-        let connect_host = target.connect_addr.ip().to_string();
-
-        let builder = if config.starttls {
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(connect_host)
-                .port(config.port)
-                .tls(Tls::Required(
-                    TlsParameters::new(target.tls_host)
-                        .map_err(|e| anyhow::anyhow!("STARTTLS relay error: {e}"))?,
-                ))
+        let tls = if config.starttls {
+            let roots = match std::env::var("MTA_RELAY_CA_PEM") {
+                Ok(value) => value,
+                Err(std::env::VarError::NotPresent) => String::new(),
+                Err(_) => anyhow::bail!("MTA_RELAY_CA_PEM must contain UTF-8 PEM text"),
+            };
+            Some(build_relay_tls(target.tls_host, &roots)?)
         } else {
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(connect_host)
-                .port(config.port)
-                .tls(Tls::None)
+            None
         };
 
-        let transport = builder
-            .timeout(Some(Duration::from_secs(config.timeout_secs as u64)))
-            .build();
-
-        info!(downstream = %addr, starttls = config.starttls, "Downstream relay initialized");
-
+        info!(
+            downstream = ?target.connect_addrs,
+            starttls = config.starttls,
+            "Downstream relay initialized"
+        );
         Ok(Self {
-            transport,
-            config: config.clone(),
+            connect_addrs: target.connect_addrs,
+            tls,
+            timeout: Duration::from_secs(u64::from(config.timeout_secs)),
+            slots: Arc::clone(&DOWNSTREAM_RELAY_SLOTS),
         })
     }
 
-    /// MTA
-
-    /// `mail_from`: SMTP MAIL FROM (None = bounce "<>")
-    /// `rcpt_to`: SMTP RCPT TO
-    /// `raw_eml`: (,)
+    /// Deliver an EML using the SMTP envelope. A null sender is a bounce.
     pub async fn relay(
         &self,
         mail_from: Option<&str>,
@@ -147,6 +178,39 @@ impl DownstreamRelay {
         raw_eml: &[u8],
         client_ip: Option<&str>,
     ) -> RelayResult {
+        self.relay_before(
+            mail_from,
+            rcpt_to,
+            raw_eml,
+            client_ip,
+            Instant::now() + self.timeout,
+        )
+        .await
+    }
+
+    pub(crate) async fn relay_before(
+        &self,
+        mail_from: Option<&str>,
+        rcpt_to: &[String],
+        raw_eml: &[u8],
+        client_ip: Option<&str>,
+        deadline: Instant,
+    ) -> RelayResult {
+        let now = Instant::now();
+        let deadline = deadline.min(now + self.timeout);
+        if now >= deadline {
+            return RelayResult::TempFail("Downstream relay deadline expired".into());
+        }
+        let admission_deadline = deadline.min(now + RELAY_ADMISSION_TIMEOUT);
+        let _slot = match timeout_at(admission_deadline, self.slots.acquire()).await {
+            Ok(Ok(slot)) => slot,
+            _ => {
+                return RelayResult::TempFail(
+                    "Downstream relay capacity temporarily unavailable".into(),
+                );
+            }
+        };
+
         let envelope = match build_envelope(mail_from, rcpt_to) {
             Ok(envelope) => envelope,
             Err(err) => {
@@ -156,41 +220,181 @@ impl DownstreamRelay {
 
         // SEC: stamp a local Received hop so the top of the chain is never
         // fully attacker-controlled (forensics + header IOC integrity).
-        let raw_eml = prepend_received_header(raw_eml, client_ip);
-
-        match self.transport.send_raw(&envelope, &raw_eml).await {
-            Ok(response) => {
-                if response.is_positive() {
-                    info!(
-                        downstream = format!("{}:{}", self.config.host, self.config.port),
-                        code = %response.code(),
-                        "Downstream accepted"
-                    );
-                    RelayResult::Accepted
-                } else {
-                    let code = response.code();
-                    let msg = response.message().collect::<Vec<_>>().join(" ");
-                    if code.severity
-                        == lettre::transport::smtp::response::Severity::TransientNegativeCompletion
-                    {
-                        warn!(code = %code, msg = %msg, "Downstream temp failure");
-                        RelayResult::TempFail(format!("{code} {msg}"))
-                    } else {
-                        warn!(code = %code, msg = %msg, "Downstream perm failure");
-                        RelayResult::PermFail(format!("{code} {msg}"))
-                    }
-                }
+        let received_header = build_received_header(client_ip);
+        let mut connection = match timeout_at(deadline, self.connect()).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => return RelayResult::ConnError(error.to_string()),
+            Err(_) => {
+                return RelayResult::ConnError("Timed out during downstream SMTP setup".into());
             }
-            Err(e) => {
-                error!(
-                    downstream = format!("{}:{}", self.config.host, self.config.port),
-                    error = %e,
-                    "Downstream connection error"
-                );
-                RelayResult::ConnError(format!("Relay error: {e}"))
+        };
+
+        match timeout_at(
+            deadline,
+            prepare_delivery(&mut connection, &envelope, raw_eml),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(result)) => return result,
+            Err(_) => {
+                return RelayResult::ConnError("Timed out before sending downstream DATA".into());
             }
         }
+
+        if Instant::now() >= deadline {
+            return RelayResult::ConnError("Timed out before sending downstream DATA".into());
+        }
+
+        // lettre adds the CRLF immediately preceding the terminating dot. It
+        // completes our last line instead of adding a blank line to the mail.
+        let payload = raw_eml.strip_suffix(b"\r\n").unwrap_or(raw_eml);
+        let received_header = if raw_eml.is_empty() {
+            received_header.trim_end_matches("\r\n")
+        } else {
+            &received_header
+        };
+        // lettre dot-stuffs each slice independently while retaining line
+        // state across slices. Keep its encoding allocation bounded.
+        let message = std::iter::once(received_header.as_bytes())
+            .chain(payload.chunks(RELAY_BODY_CHUNK_BYTES));
+        let result = match timeout_at(deadline, connection.message_iter(message)).await {
+            Ok(Ok(response)) if response.has_code(250) => {
+                info!(code = %response.code(), "Downstream accepted");
+                RelayResult::Accepted
+            }
+            Ok(Ok(response)) => RelayResult::DeliveryUncertain(format!(
+                "Unexpected response to message content: {}",
+                response.code()
+            )),
+            Ok(Err(error)) if error.is_transient() || error.is_permanent() => {
+                classify_smtp_error(error)
+            }
+            Ok(Err(error)) => RelayResult::DeliveryUncertain(error.to_string()),
+            Err(_) => {
+                RelayResult::DeliveryUncertain("Timed out after starting downstream DATA".into())
+            }
+        };
+
+        // The acknowledgement already determines the outcome. A slow or
+        // missing response to QUIT must never make a delivery look uncertain.
+        if matches!(result, RelayResult::Accepted) {
+            let quit_deadline = deadline.min(Instant::now() + Duration::from_millis(100));
+            let _ = timeout_at(quit_deadline, connection.quit()).await;
+        }
+        result
     }
+
+    async fn connect(&self) -> Result<AsyncSmtpConnection, SmtpError> {
+        let hello = ClientId::default();
+        // Connect only to addresses which passed validation at startup. Give
+        // every address a chance within the transaction's overall deadline.
+        let address_count = u32::try_from(self.connect_addrs.len())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let connect_timeout = self.timeout / address_count;
+        let mut connection = AsyncSmtpConnection::connect_tokio1(
+            self.connect_addrs.as_slice(),
+            Some(connect_timeout),
+            &hello,
+            None,
+            None,
+        )
+        .await?;
+        if let Some(tls) = self.tls.as_ref() {
+            connection.starttls(tls.clone(), &hello).await?;
+        }
+        Ok(connection)
+    }
+}
+
+fn classify_smtp_error(error: SmtpError) -> RelayResult {
+    let detail = error.to_string();
+    if error.status().map(u16::from) == Some(421) {
+        RelayResult::ConnError(detail)
+    } else if error.is_transient() {
+        RelayResult::TempFail(detail)
+    } else if error.is_permanent() {
+        RelayResult::PermFail(detail)
+    } else {
+        RelayResult::ConnError(detail)
+    }
+}
+
+fn expect_reply(reply: Result<Response, SmtpError>, codes: &[u16]) -> Result<(), RelayResult> {
+    let response = reply.map_err(classify_smtp_error)?;
+    if codes.contains(&u16::from(response.code())) {
+        return Ok(());
+    }
+    Err(RelayResult::ConnError(format!(
+        "Unexpected downstream SMTP response: {}",
+        response.code()
+    )))
+}
+
+async fn prepare_delivery(
+    connection: &mut AsyncSmtpConnection,
+    envelope: &Envelope,
+    message: &[u8],
+) -> Result<(), RelayResult> {
+    let mut options = Vec::new();
+    if !message.is_ascii() {
+        if !connection
+            .server_info()
+            .supports_feature(Extension::EightBitMime)
+        {
+            return Err(RelayResult::PermFail(
+                "Downstream does not support 8BITMIME".into(),
+            ));
+        }
+        options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+    }
+
+    expect_reply(
+        connection
+            .command(Mail::new(envelope.from().cloned(), options))
+            .await,
+        &[250],
+    )?;
+    // SMTP has one DATA result, so do not make a partial delivery that the
+    // upstream would retry for all recipients after a negative result.
+    let mut codes = Vec::with_capacity(envelope.to().len());
+    let mut first_failure = None;
+    for recipient in envelope.to() {
+        let code = match connection
+            .command(Rcpt::new(recipient.clone(), Vec::new()))
+            .await
+        {
+            Ok(reply) if matches!(u16::from(reply.code()), 250..=252) => u16::from(reply.code()),
+            Ok(reply) => {
+                return Err(RelayResult::ConnError(format!(
+                    "Unexpected downstream RCPT response: {}",
+                    reply.code()
+                )));
+            }
+            Err(error) => {
+                let code = error.status().map(u16::from);
+                match code {
+                    Some(code @ 400..=599) if code != 421 => {
+                        first_failure.get_or_insert_with(|| classify_smtp_error(error));
+                        code
+                    }
+                    _ => return Err(classify_smtp_error(error)),
+                }
+            }
+        };
+        codes.push(code);
+    }
+    if let Some(failure) = first_failure {
+        let permanent = codes.iter().filter(|code| **code >= 500).count();
+        if permanent != 0 && permanent != codes.len() {
+            return Err(RelayResult::RecipientConflict(format!(
+                "Downstream RCPT responses in envelope order: {codes:?}. No DATA was sent. Correct downstream recipient routing before release."
+            )));
+        }
+        return Err(failure);
+    }
+    expect_reply(connection.command(Data).await, &[354])
 }
 
 /// Maximum length of the client address token embedded in the Received header.
@@ -224,6 +428,7 @@ fn build_received_header(client_ip: Option<&str>) -> String {
 
 /// Prepend the local Received hop at the top of the raw message. The original
 /// header block and the head/body separator stay untouched.
+#[cfg(test)]
 fn prepend_received_header(raw_eml: &[u8], client_ip: Option<&str>) -> Vec<u8> {
     let header = build_received_header(client_ip);
     let mut out = Vec::with_capacity(raw_eml.len() + header.len());
@@ -268,16 +473,287 @@ fn build_envelope(mail_from: Option<&str>, rcpt_to: &[String]) -> Result<Envelop
 mod tests {
     use super::*;
 
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufStream};
+    use tokio::net::TcpListener;
+
     #[test]
-    fn test_relay_result_variants() {
-        let r = RelayResult::Accepted;
-        assert!(matches!(r, RelayResult::Accepted));
-        let r = RelayResult::TempFail("busy".into());
-        assert!(matches!(r, RelayResult::TempFail(_)));
-        let r = RelayResult::PermFail("rejected".into());
-        assert!(matches!(r, RelayResult::PermFail(_)));
-        let r = RelayResult::ConnError("timeout".into());
-        assert!(matches!(r, RelayResult::ConnError(_)));
+    fn invalid_configured_relay_trust_is_rejected() {
+        for invalid in [
+            "missing certificate",
+            "-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----",
+            "-----BEGIN CERTIFICATE-----\ninvalid base64!\n-----END CERTIFICATE-----",
+        ] {
+            assert!(build_relay_tls("smtp.example.test".into(), invalid).is_err());
+        }
+    }
+
+    async fn local_relay(timeout: Duration) -> (DownstreamRelay, TcpListener) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let relay = DownstreamRelay {
+            connect_addrs: vec![listener.local_addr().unwrap()],
+            tls: None,
+            timeout,
+            slots: Arc::new(Semaphore::new(MAX_ACTIVE_DOWNSTREAM_RELAYS)),
+        };
+        (relay, listener)
+    }
+
+    async fn read_line(peer: &mut BufStream<tokio::net::TcpStream>) -> Vec<u8> {
+        let mut line = Vec::new();
+        peer.read_until(b'\n', &mut line).await.unwrap();
+        line
+    }
+
+    #[tokio::test]
+    async fn recipient_outcomes_apply_to_the_whole_envelope_before_data() {
+        for (codes, expected) in [
+            ([250, 550, 251], "held"),
+            ([550, 450, 550], "held"),
+            ([550, 551, 550], "permanent"),
+            ([250, 450, 251], "temporary"),
+        ] {
+            let (relay, listener) = local_relay(Duration::from_secs(3)).await;
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut peer = BufStream::new(stream);
+                peer.write_all(b"220 test ESMTP\r\n").await.unwrap();
+                peer.flush().await.unwrap();
+                assert!(read_line(&mut peer).await.starts_with(b"EHLO "));
+                peer.write_all(b"250 test\r\n").await.unwrap();
+                peer.flush().await.unwrap();
+                assert_eq!(read_line(&mut peer).await, b"MAIL FROM:<>\r\n");
+                peer.write_all(b"250 sender accepted\r\n").await.unwrap();
+                for (i, code) in codes.into_iter().enumerate() {
+                    peer.flush().await.unwrap();
+                    assert_eq!(
+                        read_line(&mut peer).await,
+                        format!("RCPT TO:<dept{i}@example.test>\r\n").as_bytes()
+                    );
+                    peer.write_all(format!("{code} recipient result\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                peer.flush().await.unwrap();
+                assert!(
+                    read_line(&mut peer).await.is_empty(),
+                    "no DATA on mixed refusal"
+                );
+            });
+            let recipients = (0..3)
+                .map(|i| format!("dept{i}@example.test"))
+                .collect::<Vec<_>>();
+            let outcome = relay
+                .relay(
+                    None,
+                    &recipients,
+                    b"Subject: Inventory\r\n\r\nOffice supplies\r\n",
+                )
+                .await;
+            match (expected, outcome) {
+                ("held", RelayResult::RecipientConflict(detail)) => {
+                    assert!(detail.contains(&format!("{codes:?}")))
+                }
+                ("permanent", RelayResult::PermFail(_))
+                | ("temporary", RelayResult::TempFail(_)) => {}
+                (expected, actual) => panic!("expected {expected}, received {actual:?}"),
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    async fn receive_message(listener: TcpListener, final_reply: Option<&[u8]>) -> Vec<u8> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut peer = BufStream::new(stream);
+        peer.write_all(b"220 downstream.example ESMTP\r\n")
+            .await
+            .unwrap();
+        peer.flush().await.unwrap();
+        assert!(read_line(&mut peer).await.starts_with(b"EHLO "));
+        peer.write_all(b"250 downstream.example\r\n").await.unwrap();
+        peer.flush().await.unwrap();
+        assert_eq!(read_line(&mut peer).await, b"MAIL FROM:<>\r\n");
+        peer.write_all(b"250 sender accepted\r\n").await.unwrap();
+        peer.flush().await.unwrap();
+        assert_eq!(
+            read_line(&mut peer).await,
+            b"RCPT TO:<receiver@example.test>\r\n"
+        );
+        peer.write_all(b"250 recipient accepted\r\n").await.unwrap();
+        peer.flush().await.unwrap();
+        assert_eq!(read_line(&mut peer).await, b"DATA\r\n");
+        peer.write_all(b"354 send message\r\n").await.unwrap();
+        peer.flush().await.unwrap();
+        let mut message = Vec::new();
+        loop {
+            let line = read_line(&mut peer).await;
+            if line == b".\r\n" {
+                break;
+            }
+            assert!(
+                !line.is_empty(),
+                "SMTP body ended before the terminating dot"
+            );
+            message.extend_from_slice(line.strip_prefix(b"..").map_or(&line, |_| &line[1..]));
+        }
+        if let Some(final_reply) = final_reply {
+            peer.write_all(final_reply).await.unwrap();
+            peer.flush().await.unwrap();
+        }
+        if read_line(&mut peer).await == b"QUIT\r\n" {
+            peer.write_all(b"221 closing connection\r\n").await.unwrap();
+            peer.flush().await.unwrap();
+        }
+        message
+    }
+
+    #[tokio::test]
+    async fn smtp_data_classifies_the_receiver_response_and_preserves_message_bytes() {
+        let mut raw = b"From: sender@example.test\r\nTo: receiver@example.test\r\n\r\n".to_vec();
+        while raw.len() < RELAY_BODY_CHUNK_BYTES - 128 {
+            raw.extend_from_slice(b"Normal message body text.\r\n");
+        }
+        // Place CR and LF in different codec slices immediately before a dot line.
+        raw.resize(RELAY_BODY_CHUNK_BYTES - 1, b'x');
+        raw.extend_from_slice(b"\r\n.dot line\r\n");
+        for (reply_code, smtp_reply) in [
+            (250, b"250 message accepted\r\n".as_slice()),
+            (421, b"421 service shutting down\r\n".as_slice()),
+            (450, b"450 mailbox busy\r\n".as_slice()),
+            (550, b"550 mailbox unavailable\r\n".as_slice()),
+        ] {
+            let (relay, listener) = local_relay(Duration::from_secs(3)).await;
+            let peer = tokio::spawn(receive_message(listener, Some(smtp_reply)));
+            let reply = relay
+                .relay(None, &["receiver@example.test".into()], &raw)
+                .await;
+            assert!(
+                matches!(
+                    (&reply, reply_code),
+                    (RelayResult::Accepted, 250)
+                        | (RelayResult::ConnError(_), 421)
+                        | (RelayResult::TempFail(_), 450)
+                        | (RelayResult::PermFail(_), 550)
+                ),
+                "{reply:?} for {reply_code}",
+            );
+            let message = peer.await.unwrap();
+            let boundary = message
+                .windows(2)
+                .position(|bytes| bytes == b"\r\n")
+                .unwrap();
+            assert!(message.starts_with(b"Received: "));
+            assert_eq!(&message[boundary + 2..], raw.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn tries_the_next_pinned_address_when_tcp_connect_is_refused() {
+        let (mut relay, listener) = local_relay(Duration::from_secs(3)).await;
+        let non_listening = tokio::net::TcpSocket::new_v4().unwrap();
+        non_listening.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        relay
+            .connect_addrs
+            .insert(0, non_listening.local_addr().unwrap());
+
+        let peer = tokio::spawn(receive_message(listener, Some(b"250 accepted\r\n")));
+        let reply = relay
+            .relay(
+                None,
+                &["receiver@example.test".into()],
+                b"Subject: Test\r\n\r\nHello\r\n",
+            )
+            .await;
+        assert!(matches!(reply, RelayResult::Accepted), "{reply:?}");
+        assert!(peer.await.unwrap().ends_with(b"Hello\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_legacy_hop_cannot_receive_an_unnegotiated_8bit_body() {
+        let (relay, listener) = local_relay(Duration::from_secs(3)).await;
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer = BufStream::new(stream);
+            peer.write_all(b"220 downstream.example ESMTP\r\n")
+                .await
+                .unwrap();
+            peer.flush().await.unwrap();
+            assert!(read_line(&mut peer).await.starts_with(b"EHLO "));
+            peer.write_all(b"250 downstream.example\r\n").await.unwrap();
+            peer.flush().await.unwrap();
+            assert!(
+                read_line(&mut peer).await.is_empty(),
+                "no SMTP envelope should be sent"
+            );
+        });
+        let reply = relay
+            .relay(
+                None,
+                &["receiver@example.test".into()],
+                "Subject: Test\r\n\r\n正常邮件\r\n".as_bytes(),
+            )
+            .await;
+        assert!(matches!(reply, RelayResult::PermFail(detail) if detail.contains("8BITMIME")));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn downstream_greeting_timeout_is_bounded_before_any_message_can_be_sent() {
+        let (relay, listener) = local_relay(Duration::from_millis(150)).await;
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        });
+
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay.relay(None, &["receiver@example.test".into()], b"Hello"),
+        )
+        .await
+        .expect("relay must have its own greeting deadline");
+        assert!(matches!(reply, RelayResult::ConnError(_)), "{reply:?}");
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saturated_relay_defers_without_opening_another_connection() {
+        let (mut relay, listener) = local_relay(Duration::from_millis(150)).await;
+        relay.slots = Arc::new(Semaphore::new(1));
+        let hold = Arc::clone(&relay.slots).acquire_owned().await.unwrap();
+
+        let reply = relay
+            .relay(
+                None,
+                &["receiver@example.test".into()],
+                b"Subject: Test\r\n\r\nHello\r\n",
+            )
+            .await;
+        assert!(matches!(reply, RelayResult::TempFail(detail) if detail.contains("capacity")));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(hold);
+        assert_eq!(relay.slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_data_acknowledgement_reports_an_uncertain_delivery() {
+        let (relay, listener) = local_relay(Duration::from_millis(500)).await;
+        let peer = tokio::spawn(receive_message(listener, None));
+        let reply = relay
+            .relay(
+                None,
+                &["receiver@example.test".into()],
+                b"Subject: Test\r\n\r\nHello\r\n",
+            )
+            .await;
+        assert!(
+            matches!(reply, RelayResult::DeliveryUncertain(_)),
+            "{reply:?}"
+        );
+        assert!(peer.await.unwrap().ends_with(b"Hello\r\n"));
     }
 
     #[test]
@@ -492,8 +968,8 @@ mod tests {
 
         let target = resolve_relay_target(&config).expect("private relay IP should be allowed");
         assert_eq!(
-            target.connect_addr,
-            "10.0.0.33:2525".parse().expect("valid socket addr")
+            target.connect_addrs,
+            vec!["10.0.0.33:2525".parse().expect("valid socket addr")]
         );
         assert_eq!(target.tls_host, "10.0.0.33");
     }

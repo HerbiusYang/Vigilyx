@@ -450,7 +450,7 @@ pub enum EmailInspectionStatus {
     /// The message content and retained attachments were inspected completely.
     #[default]
     Inspected,
-    /// TLS or another transport boundary prevented content inspection.
+    /// Transport or message encryption prevented content inspection.
     Encrypted,
     /// Capture or parser budgets left part of the message uninspected.
     Incomplete,
@@ -680,6 +680,9 @@ pub struct EmailSession {
     /// Session source (`sniffer`, `mta_proxy`, or `import`).
     #[serde(default)]
     pub source: SessionSource,
+    /// TLS state observed by the accepting SMTP endpoint, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_tls: Option<bool>,
     /// SMTP EHLO/HELO identity captured by the inline MTA for SPF evaluation.
     /// It is transport context rather than message content and is never
     /// accepted from or persisted through public APIs.
@@ -747,6 +750,7 @@ impl EmailSession {
             threat_level: None,
             threat_type: None,
             source: SessionSource::default(),
+            transport_tls: None,
             smtp_helo: None,
             release_rescan: None,
         }
@@ -777,6 +781,13 @@ impl EmailSession {
         )
     }
 
+    /// Capture or parser diagnostic that limits inspection of this session.
+    pub fn inspection_error(&self) -> Option<&str> {
+        self.error_reason
+            .as_deref()
+            .filter(|reason| reason.starts_with("inspection:"))
+    }
+
     /// Return whether the session contains enough content for downstream analysis.
     pub fn has_analyzable_content(&self) -> bool {
         !self.content.headers.is_empty()
@@ -784,10 +795,7 @@ impl EmailSession {
             || self.content.body_html.is_some()
             || !self.content.attachments.is_empty()
             || !self.content.links.is_empty()
-            || self
-                .error_reason
-                .as_deref()
-                .is_some_and(|reason| reason.starts_with("inspection:"))
+            || self.inspection_error().is_some()
     }
 
     /// Return the number of attachments.
@@ -896,6 +904,308 @@ impl EmailSession {
         }
 
         eml
+    }
+
+    /// Reconstruct a standards-compliant RFC 2045/2046 EML for user download.
+    ///
+    /// Unlike [`Self::reconstruct_eml`] (which appends raw decoded attachment
+    /// bytes for AV/YARA stream scanning), this emits valid `multipart/mixed`
+    /// and `multipart/alternative` boundaries with 76-char wrapped Base64 parts
+    /// so mail clients can open embedded PDFs and other attachments intact.
+    pub fn reconstruct_download_eml_limited(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        if let Some(raw_mime) = &self.content.raw_mime {
+            return (raw_mime.len() <= max_bytes).then(|| raw_mime.clone());
+        }
+
+        let downloadable_attachments: Vec<&EmailAttachment> = self
+            .content
+            .attachments
+            .iter()
+            .filter(|att| att.content_base64.is_some())
+            .collect();
+
+        if self.content.headers.is_empty()
+            && self.content.body_text.is_none()
+            && self.content.body_html.is_none()
+            && downloadable_attachments.is_empty()
+        {
+            return Some(Vec::new());
+        }
+
+        // Bound output size before allocating large buffers.
+        let mut estimate = 512usize;
+        for (name, value) in &self.content.headers {
+            estimate = estimate
+                .saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(4);
+        }
+        if let Some(text) = &self.content.body_text {
+            estimate = estimate.saturating_add(text.len().saturating_mul(4) / 3 + 256);
+        }
+        if let Some(html) = &self.content.body_html {
+            estimate = estimate.saturating_add(html.len().saturating_mul(4) / 3 + 256);
+        }
+        for att in &downloadable_attachments {
+            if let Some(b64) = &att.content_base64 {
+                estimate = estimate
+                    .saturating_add(b64.len())
+                    .saturating_add((b64.len() / 76).saturating_mul(2))
+                    .saturating_add(512);
+            }
+        }
+        if estimate > max_bytes {
+            return None;
+        }
+
+        let mut eml = Vec::with_capacity(estimate.min(max_bytes));
+        let has_body = self.content.body_text.is_some() || self.content.body_html.is_some();
+        let needs_mime_envelope = has_body || !downloadable_attachments.is_empty();
+
+        for (name, value) in &self.content.headers {
+            if needs_mime_envelope
+                && (name.eq_ignore_ascii_case("content-type")
+                    || name.eq_ignore_ascii_case("content-transfer-encoding")
+                    || name.eq_ignore_ascii_case("mime-version"))
+            {
+                continue;
+            }
+            let clean_name: String = name
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            let clean_value: String = value
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            if clean_name.is_empty() {
+                continue;
+            }
+            eml.extend_from_slice(clean_name.as_bytes());
+            eml.extend_from_slice(b": ");
+            eml.extend_from_slice(clean_value.as_bytes());
+            eml.extend_from_slice(b"\r\n");
+        }
+
+        let id_hex = self.id.simple().to_string();
+        let mixed_boundary = format!("----=_VigilyxMixed_{id_hex}");
+        let alt_boundary = format!("----=_VigilyxAlt_{id_hex}");
+
+        if !downloadable_attachments.is_empty() {
+            eml.extend_from_slice(b"MIME-Version: 1.0\r\n");
+            eml.extend_from_slice(
+                format!("Content-Type: multipart/mixed; boundary=\"{mixed_boundary}\"\r\n\r\n")
+                    .as_bytes(),
+            );
+
+            if self.content.body_text.is_some() && self.content.body_html.is_some() {
+                eml.extend_from_slice(format!("--{mixed_boundary}\r\n").as_bytes());
+                eml.extend_from_slice(
+                    format!(
+                        "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                if let Some(text) = &self.content.body_text {
+                    append_base64_mime_part(
+                        &mut eml,
+                        &alt_boundary,
+                        "text/plain; charset=\"utf-8\"",
+                        None,
+                        text.as_bytes(),
+                    );
+                }
+                if let Some(html) = &self.content.body_html {
+                    append_base64_mime_part(
+                        &mut eml,
+                        &alt_boundary,
+                        "text/html; charset=\"utf-8\"",
+                        None,
+                        html.as_bytes(),
+                    );
+                }
+                eml.extend_from_slice(format!("--{alt_boundary}--\r\n").as_bytes());
+            } else if let Some(text) = &self.content.body_text {
+                append_base64_mime_part(
+                    &mut eml,
+                    &mixed_boundary,
+                    "text/plain; charset=\"utf-8\"",
+                    None,
+                    text.as_bytes(),
+                );
+            } else if let Some(html) = &self.content.body_html {
+                append_base64_mime_part(
+                    &mut eml,
+                    &mixed_boundary,
+                    "text/html; charset=\"utf-8\"",
+                    None,
+                    html.as_bytes(),
+                );
+            }
+
+            for att in downloadable_attachments {
+                let Some(b64) = att.content_base64.as_deref() else {
+                    continue;
+                };
+                let ct = sanitize_mime_content_type(&att.content_type);
+                let ascii_name = sanitize_ascii_mime_filename(&att.filename, "attachment.bin");
+                let utf8_name = percent_encode_rfc5987(&att.filename);
+                eml.extend_from_slice(format!("--{mixed_boundary}\r\n").as_bytes());
+                eml.extend_from_slice(
+                    format!("Content-Type: {ct}; name=\"{ascii_name}\"\r\n").as_bytes(),
+                );
+                eml.extend_from_slice(
+                    format!(
+                        "Content-Disposition: attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}\r\n"
+                    )
+                    .as_bytes(),
+                );
+                eml.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n\r\n");
+                append_wrapped_base64_str(&mut eml, b64);
+            }
+            eml.extend_from_slice(format!("--{mixed_boundary}--\r\n").as_bytes());
+        } else if self.content.body_text.is_some() && self.content.body_html.is_some() {
+            eml.extend_from_slice(b"MIME-Version: 1.0\r\n");
+            eml.extend_from_slice(
+                format!("Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n")
+                    .as_bytes(),
+            );
+            if let Some(text) = &self.content.body_text {
+                append_base64_mime_part(
+                    &mut eml,
+                    &alt_boundary,
+                    "text/plain; charset=\"utf-8\"",
+                    None,
+                    text.as_bytes(),
+                );
+            }
+            if let Some(html) = &self.content.body_html {
+                append_base64_mime_part(
+                    &mut eml,
+                    &alt_boundary,
+                    "text/html; charset=\"utf-8\"",
+                    None,
+                    html.as_bytes(),
+                );
+            }
+            eml.extend_from_slice(format!("--{alt_boundary}--\r\n").as_bytes());
+        } else if let Some(html) = &self.content.body_html {
+            eml.extend_from_slice(b"MIME-Version: 1.0\r\n");
+            eml.extend_from_slice(b"Content-Type: text/html; charset=\"utf-8\"\r\n");
+            eml.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n\r\n");
+            append_encoded_base64_bytes(&mut eml, html.as_bytes());
+        } else if let Some(text) = &self.content.body_text {
+            eml.extend_from_slice(b"MIME-Version: 1.0\r\n");
+            eml.extend_from_slice(b"Content-Type: text/plain; charset=\"utf-8\"\r\n");
+            eml.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n\r\n");
+            append_encoded_base64_bytes(&mut eml, text.as_bytes());
+        } else {
+            eml.extend_from_slice(b"\r\n");
+        }
+
+        (eml.len() <= max_bytes).then_some(eml)
+    }
+}
+
+fn append_base64_mime_part(
+    out: &mut Vec<u8>,
+    boundary: &str,
+    content_type: &str,
+    disposition: Option<&str>,
+    raw_bytes: &[u8],
+) {
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    out.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+    if let Some(disp) = disposition {
+        out.extend_from_slice(format!("Content-Disposition: {disp}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n\r\n");
+    append_encoded_base64_bytes(out, raw_bytes);
+}
+
+fn append_encoded_base64_bytes(out: &mut Vec<u8>, raw_bytes: &[u8]) {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+    append_wrapped_base64_str(out, &encoded);
+}
+
+fn append_wrapped_base64_str(out: &mut Vec<u8>, b64: &str) {
+    let mut col = 0usize;
+    for byte in b64.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        out.push(byte);
+        col += 1;
+        if col == 76 {
+            out.extend_from_slice(b"\r\n");
+            col = 0;
+        }
+    }
+    if col > 0 {
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+fn sanitize_mime_content_type(content_type: &str) -> &str {
+    let base = content_type.split(';').next().unwrap_or_default().trim();
+    if base.is_empty()
+        || !base.contains('/')
+        || base
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'"' | b'\\'))
+    {
+        "application/octet-stream"
+    } else {
+        base
+    }
+}
+
+fn sanitize_ascii_mime_filename(filename: &str, fallback: &str) -> String {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() => {
+            let clean_ext: String = e
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect();
+            (s, clean_ext)
+        }
+        _ => (base, String::new()),
+    };
+    let clean_stem: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(100)
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string();
+    match (clean_stem.is_empty(), ext.is_empty()) {
+        (false, false) => format!("{clean_stem}.{ext}"),
+        (false, true) => clean_stem,
+        (true, false) => format!("attachment.{ext}"),
+        (true, true) => fallback.to_string(),
+    }
+}
+
+fn percent_encode_rfc5987(value: &str) -> String {
+    let base = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    let mut out = String::with_capacity(base.len());
+    for byte in base.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else if !byte.is_ascii_control() {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    if out.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        out
     }
 }
 
@@ -1071,6 +1381,16 @@ pub const MAX_EMAIL_LINKS: usize = 5000;
 /// full copy in the session stream and database JSON.
 pub const MAX_RETAINED_RAW_MIME_BYTES: usize = 8 * 1024 * 1024;
 
+/// S/MIME content available to the inspection engine. This is independent of
+/// SMTP transport encryption and does not establish the sender's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmimeInspection {
+    Extracted,
+    Encrypted,
+    Unreadable,
+}
+
 /// Parsed content extracted from an email session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EmailContent {
@@ -1082,6 +1402,9 @@ pub struct EmailContent {
     pub body_html: Option<String>,
     /// Parsed attachments.
     pub attachments: Vec<EmailAttachment>,
+    /// Inspection of each CMS envelope, keyed by the retained container's SHA-256.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub smime_parts: std::collections::BTreeMap<String, SmimeInspection>,
     /// Links extracted from the body.
     pub links: Vec<EmailLink>,
     /// Approximate raw message size in bytes.
@@ -1104,6 +1427,10 @@ pub struct EmailContent {
     /// coverage gap, never as "fully scanned".
     #[serde(default)]
     pub truncated: bool,
+    /// True when the decoder clipped a text or HTML MIME part at the message's
+    /// cumulative body-byte budget. Older records only know `truncated`.
+    #[serde(default)]
+    pub decoded_body_truncated: bool,
     /// Number of attachments dropped because the per-message attachment count
     /// budget was exceeded. Zero means every declared attachment is present.
     #[serde(default)]
@@ -1203,9 +1530,20 @@ impl EmailContent {
         EmailLinkExtractionSource::Unknown
     }
 
+    pub fn has_uninspected_smime(&self) -> bool {
+        self.smime_parts
+            .values()
+            .any(|part| *part != SmimeInspection::Extracted)
+    }
+
     /// Whether the message must not be presented as fully inspected.
     pub fn has_inspection_coverage_gap(&self) -> bool {
-        !self.is_complete || self.truncated || self.dropped_attachments > 0 || self.links_truncated
+        !self.is_complete
+            || self.truncated
+            || self.decoded_body_truncated
+            || self.dropped_attachments > 0
+            || self.links_truncated
+            || self.has_uninspected_smime()
     }
 
     pub fn add_header(&mut self, name: String, value: String) {
@@ -2534,6 +2872,49 @@ mod tests {
 
         assert!(session.estimated_reconstructed_eml_size() >= 11);
         assert!(session.reconstruct_eml_limited(10).is_none());
+    }
+
+    #[test]
+    fn reconstruct_download_eml_emits_valid_multipart_with_base64_pdf_attachment() {
+        use base64::Engine as _;
+
+        let mut session = EmailSession::new(
+            Protocol::Smtp,
+            "10.0.0.1".to_string(),
+            12345,
+            "10.0.0.2".to_string(),
+            25,
+        );
+        session.content.headers = vec![
+            ("From".to_string(), "sender@example.test".to_string()),
+            ("Subject".to_string(), "Contract".to_string()),
+            (
+                "Content-Type".to_string(),
+                "multipart/mixed; boundary=\"old\"".to_string(),
+            ),
+        ];
+        session.content.body_text = Some("See attached PDF.".to_string());
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(pdf_bytes);
+        session.content.attachments = vec![EmailAttachment {
+            filename: "报价单.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size: pdf_bytes.len(),
+            hash: "abc".to_string(),
+            content_base64: Some(pdf_b64.clone()),
+        }];
+
+        let eml = session
+            .reconstruct_download_eml_limited(1024 * 1024)
+            .expect("valid multipart EML");
+        let eml_text = String::from_utf8(eml).expect("valid ASCII/UTF-8 MIME output");
+        assert!(eml_text.contains("MIME-Version: 1.0\r\n"));
+        assert!(eml_text.contains("Content-Type: multipart/mixed; boundary="));
+        assert!(!eml_text.contains("boundary=\"old\""));
+        assert!(eml_text.contains("Content-Type: application/pdf; name=\"attachment.pdf\""));
+        assert!(eml_text.contains("filename*=UTF-8''%E6%8A%A5%E4%BB%B7%E5%8D%95.pdf"));
+        assert!(eml_text.contains("Content-Transfer-Encoding: base64\r\n\r\n"));
+        assert!(eml_text.contains(&pdf_b64));
     }
 
     #[test]

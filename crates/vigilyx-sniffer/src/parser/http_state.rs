@@ -22,7 +22,7 @@ use tracing::{debug, trace, warn};
 use vigilyx_core::HttpMethod;
 
 /// Soft threshold used by tests for the in-memory body retention strategy.
-#[allow(dead_code)]
+#[cfg(test)]
 const MAX_BODY_IN_MEMORY: usize = 256 * 1024;
 
 /// Hard upper bound for a single HTTP request body.

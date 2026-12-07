@@ -25,8 +25,24 @@ and results are not release configuration.
   `VIGILYX_FT_ROOT` (required) to the experiment root under
   `/data/vigilyx-training/` on the training server, never the shared system
   disk, and `VIGILYX_DCUS` (e.g. `6,7`) to the cards `kfold_finish.sh` may score on.
+- `audit_folds.py` audits fold data before training: cross-fold near-duplicates
+  (leakage), label-skewed surface cues and tokens, and random texts to read.
+- `make_probes.py` writes shortcut probes from corpus rows (innocuous sentences
+  with malicious-skewed words in benign mail, quoted chains removed or faked);
+  `score_counterfactual.py --scores-name` scores them with the held-out fold
+  models and reports decision flips.
+- `make_cda.py` writes counterfactual train-only rows against those shortcuts and
+  `add_corpus_variants.py` ties them, and re-rendered corpus records, to their
+  source's test fold, so fold dev/test files stay byte-identical. Keep training
+  sentences away from the probe topics, or the probe measures memory.
+- `compare_candidates.py` compares candidate ensembles out of fold on identical
+  rows with the engine's decision rule and McNemar tests.
 - `score_rows.py` scores a jsonl with an existing package's members and
   decision rule, e.g. an earlier package on newly added data.
+- `score_package_cpu.py` scores a jsonl with a package on CPU through ONNX
+  Runtime, as the engine does (written for the 77 red-team set; not yet run).
+- `V3_TRAINING_NOTES.md` records the v3 experiment (2026-11-17/18): rounds,
+  results, probe outcomes, lessons and next steps.
 - `package_final.py` creates an ensemble package containing `ensemble.json`,
   each member's `model.onnx`, `tokenizer.json`, and `classifier_config.json`.
 - `intent_parity_cases.py` prepares inputs for the engine's explicitly ignored

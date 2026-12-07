@@ -4,8 +4,6 @@
 //! the candidate model remains covered beside the IOC pipeline while rollout
 //! is still shadow-only.
 
-#![allow(dead_code)]
-
 #[cfg(test)]
 mod tests {
     use vigilyx_core::security::ioc_shadow::{log_likelihood_ratio, score_from_counts};

@@ -27,14 +27,10 @@ RUN groupadd -r vigilyx && useradd -r -g vigilyx -d /app vigilyx \
 USER vigilyx
 
 # Default environment variables
-# SEC-18: fail closed by default, consistent with docker-compose.yml
-# (${MTA_FAIL_OPEN:-false}) and the code default in crates/vigilyx-mta/src/config.rs.
-# Only set MTA_FAIL_OPEN=true explicitly if delivery must take priority over scanning.
 ENV RUST_LOG=info,vigilyx_mta=info,vigilyx_engine=info \
     MTA_LISTEN_HOST=0.0.0.0 \
     MTA_SMTP_PORT=25 \
     MTA_INLINE_TIMEOUT_SECS=8 \
-    MTA_FAIL_OPEN=false \
     MTA_MAX_CONNECTIONS=100 \
     MTA_MAX_RECIPIENTS=50 \
     MTA_HOSTNAME=vigilyx-mta

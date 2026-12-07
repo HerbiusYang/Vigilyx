@@ -24,8 +24,6 @@ use crate::db::Database;
 static LAST_ROTATE_CHECK: AtomicI64 = AtomicI64::new(0);
 
 /// Import sessions (batch insert/upsert with merge).
-///
-/// Performance notes: uses batch UPSERT + IN query to merge existing sessions.
 pub async fn import_sessions(
     State(state): State<Arc<AppState>>,
     Json(sessions): Json<Vec<EmailSession>>,
@@ -51,11 +49,8 @@ pub async fn import_sessions(
     {
         Ok(result) => result,
         Err(e) => {
-            tracing::warn!("Batch session save failed: {}", e);
-            return ApiResponse::ok(serde_json::json!({
-                "imported": 0,
-                "total": sessions.len()
-            }));
+            return ApiResponse::<serde_json::Value>::server_error(&e, "Batch session save failed")
+                .into_response();
         }
     };
 
@@ -64,29 +59,25 @@ pub async fn import_sessions(
         merged.iter().map(|s| (s.id, s)).collect();
 
     for (i, session) in sessions.iter().enumerate() {
-        let broadcast_session = merged_map
-            .get(&session.id)
-            .map(|s| (*s).clone())
-            .unwrap_or_else(|| session.clone());
+        if state.messaging.ws_tx.receiver_count() == 0 {
+            continue;
+        }
+        let broadcast_session = merged_map.get(&session.id).copied().unwrap_or(session);
         let session_signal = broadcast_session.ws_signal();
 
         let ws_msg = if i < is_new_vec.len() && is_new_vec[i] {
-            WsMessage::NewSession(session_signal.clone())
+            WsMessage::NewSession(session_signal)
         } else {
             WsMessage::SessionUpdate(session_signal)
         };
-        if state.messaging.ws_tx.receiver_count() > 0 {
-            let _ = state.messaging.ws_tx.send(ws_msg);
-        }
-
-        // Engine processes sessions via Redis Streams
-        // API does not run SecurityEngine directly
+        let _ = state.messaging.ws_tx.send(ws_msg);
     }
 
     ApiResponse::ok(serde_json::json!({
         "imported": success_count,
         "total": sessions.len()
     }))
+    .into_response()
 }
 
 /// Update traffic statistics and broadcast via WebSocket
@@ -481,26 +472,19 @@ pub async fn precise_clear(
         .into_response();
     }
 
-    let result = match req.target.as_str() {
-        "sessions" => {
-            let days = req.older_than_days.unwrap_or(0);
-            if days > 0 {
-                let cutoff = chrono::Utc::now() - chrono::Duration::days(days as i64);
-                let cutoff_str = cutoff.to_rfc3339();
-                clear_sessions_precisely(&state.db, Some(&cutoff_str)).await
-            } else {
-                clear_sessions_precisely(&state.db, None).await
-            }
+    let target = match req.target.as_str() {
+        "sessions" if req.older_than_days.unwrap_or(0) > 0 => {
+            let days = chrono::Days::new(u64::from(req.older_than_days.unwrap_or(0)));
+            let Some(cutoff) = chrono::Utc::now().checked_sub_days(days) else {
+                return ApiResponse::<serde_json::Value>::bad_request(
+                    "Invalid session retention period",
+                )
+                .into_response();
+            };
+            HistoryTarget::Sessions(Some(cutoff.to_rfc3339()))
         }
-        "verdicts" => {
-            let level = req.threat_level.as_deref().unwrap_or("all");
-            if level == "all" {
-                clear_verdicts_precisely(&state.db, None).await
-            } else {
-                clear_verdicts_precisely(&state.db, Some(level)).await
-            }
-        }
-        "both" => clear_all_session_and_security_data(&state.db).await,
+        "sessions" | "both" => HistoryTarget::Sessions(None),
+        "verdicts" => HistoryTarget::Verdicts(req.threat_level.as_deref().filter(|v| *v != "all")),
         _ => {
             return ApiResponse::<serde_json::Value>::bad_request(
                 "Unknown target. Options: sessions, verdicts, both",
@@ -509,16 +493,23 @@ pub async fn precise_clear(
         }
     };
 
+    let mut result = clear_history(&state.db, &target).await;
+    if result.as_ref().is_err_and(history_write_conflict) {
+        result = clear_history(&state.db, &target).await;
+    }
     let elapsed_ms = start.elapsed().as_millis();
 
     match result {
-        Ok(_) => {
+        Ok(counts) => {
             let desc = format!(
-                "target={}, threat_level={}, older_than_days={}, elapsed={}ms",
+                "target={}, threat_level={}, older_than_days={}, elapsed={}ms, sessions_deleted={}, verdicts_deleted={}, quarantine_deleted={}",
                 req.target,
                 req.threat_level.as_deref().unwrap_or("n/a"),
                 req.older_than_days.unwrap_or(0),
-                elapsed_ms
+                elapsed_ms,
+                counts.sessions,
+                counts.verdicts,
+                counts.quarantine
             );
             tracing::info!("Precise clear: {}", desc);
             let db = state.engine_db.clone();
@@ -543,10 +534,18 @@ pub async fn precise_clear(
             ApiResponse::ok(serde_json::json!({
                 "message": "Clear completed",
                 "details": desc,
-                "elapsed_ms": elapsed_ms
+                "elapsed_ms": elapsed_ms,
+                "deleted": counts
             }))
             .into_response()
         }
+        Err(e) if history_write_conflict(&e) => (
+            axum::http::StatusCode::CONFLICT,
+            ApiResponse::<serde_json::Value>::err(
+                "History changed during cleanup. Retry to clear a new snapshot.",
+            ),
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!("Precise clear failed: {}", e);
             ApiResponse::<serde_json::Value>::server_error(&e, "Operation failed").into_response()
@@ -554,99 +553,108 @@ pub async fn precise_clear(
     }
 }
 
-async fn clear_sessions_precisely(db: &Database, cutoff: Option<&str>) -> anyhow::Result<()> {
-    let mut tx = db.pool().begin().await?;
-    let http_temp_ids = clear_http_session_data(&mut tx, cutoff).await?;
+fn history_write_conflict(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(db))
+        if matches!(db.code().as_deref(), Some("40001" | "40P01")))
+}
 
-    if let Some(cutoff) = cutoff {
-        delete_session_linked_rows(&mut tx, cutoff).await?;
-        execute_tx(
-            &mut tx,
-            "DELETE FROM security_verdicts \
-             WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1)",
-            Some(cutoff),
-        )
+enum HistoryTarget<'a> {
+    Sessions(Option<String>),
+    Verdicts(Option<&'a str>),
+}
+
+#[derive(Default, Serialize)]
+struct ClearedRows {
+    sessions: u64,
+    verdicts: u64,
+    quarantine: u64,
+}
+
+async fn clear_history(db: &Database, target: &HistoryTarget<'_>) -> anyhow::Result<ClearedRows> {
+    let mut tx = db.pool().begin().await?;
+    // All deletes must see the same intake and release state. An MTA writes
+    // its pending audit before creating the session or its first verdict.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
         .await?;
-        execute_tx(
-            &mut tx,
-            "DELETE FROM sessions WHERE started_at < $1",
-            Some(cutoff),
-        )
-        .await?;
-    } else {
-        clear_all_session_and_security_rows(&mut tx).await?;
-        execute_tx(&mut tx, "DELETE FROM sessions", None).await?;
+    let (linked_filter, verdict_filter, parameter) = match target {
+        HistoryTarget::Sessions(Some(cutoff)) => (
+            "(r.session_id IN (SELECT id FROM sessions WHERE started_at < $1)
+              OR r.verdict_id IN (SELECT v.id FROM security_verdicts v JOIN sessions s ON s.id = v.session_id WHERE s.started_at < $1))",
+            "r.session_id IN (SELECT id FROM sessions WHERE started_at < $1)",
+            Some(cutoff.as_str()),
+        ),
+        HistoryTarget::Verdicts(Some(level)) => (
+            "r.verdict_id IN (SELECT id FROM security_verdicts WHERE threat_level = $1)",
+            "r.threat_level = $1",
+            Some(*level),
+        ),
+        HistoryTarget::Verdicts(None) => ("r.verdict_id IS NOT NULL", "TRUE", None),
+        HistoryTarget::Sessions(None) => ("TRUE", "TRUE", None),
+    };
+
+    // Lock eligible quarantine records before touching their evidence. Any
+    // claim already holding a row lock is skipped together with its history.
+    // A release started after this snapshot cannot claim a row being removed.
+    let protect = format!(
+        "CREATE TEMP TABLE clear_protected_mail ON COMMIT DROP AS
+         WITH removable AS MATERIALIZED (
+             SELECT r.id FROM quarantine r WHERE {linked_filter}
+               AND r.status NOT IN ('releasing', 'release_uncertain')
+               AND (NOT r.delivery_custody OR r.status = 'released') FOR UPDATE SKIP LOCKED
+         )
+         SELECT q.session_id, q.verdict_id, q.release_rescan_verdict_id FROM quarantine q
+           WHERE q.status <> 'released' AND NOT EXISTS (SELECT 1 FROM removable d WHERE d.id = q.id)
+         UNION ALL
+         SELECT session_id, verdict_id, NULL FROM data_security_email_reviews
+           WHERE source = 'mta_proxy' AND delivery_status = 'mta_audit_pending'"
+    );
+    execute_tx(&mut tx, &protect, parameter).await?;
+    sqlx::query("CREATE TEMP TABLE clear_protected_verdicts ON COMMIT DROP AS
+        SELECT v.id FROM security_verdicts v
+          WHERE v.session_id IN (SELECT session_id FROM pg_temp.clear_protected_mail)
+        UNION SELECT verdict_id FROM pg_temp.clear_protected_mail WHERE verdict_id IS NOT NULL
+        UNION SELECT release_rescan_verdict_id FROM pg_temp.clear_protected_mail WHERE release_rescan_verdict_id IS NOT NULL")
+        .execute(&mut *tx).await?;
+
+    let mut counts = ClearedRows::default();
+    for table in [
+        "quarantine",
+        "security_module_results",
+        "security_feedback",
+        "security_alerts",
+        "training_samples",
+    ] {
+        let sql = format!(
+            "DELETE FROM {table} r WHERE {linked_filter}
+             AND NOT EXISTS (SELECT 1 FROM pg_temp.clear_protected_mail p WHERE p.session_id = r.session_id)
+             AND NOT EXISTS (SELECT 1 FROM pg_temp.clear_protected_verdicts p WHERE p.id = r.verdict_id)"
+        );
+        let deleted = execute_tx(&mut tx, &sql, parameter).await?;
+        if table == "quarantine" {
+            counts.quarantine = deleted;
+        }
     }
+    let delete_verdicts = format!(
+        "DELETE FROM security_verdicts r WHERE {verdict_filter}
+         AND NOT EXISTS (SELECT 1 FROM pg_temp.clear_protected_verdicts p WHERE p.id = r.id)"
+    );
+    counts.verdicts = execute_tx(&mut tx, &delete_verdicts, parameter).await?;
 
-    tx.commit().await?;
-    // SEC-M01: avoid blocking the async runtime with std::fs operations
-    let ids = http_temp_ids;
-    let _ = tokio::task::spawn_blocking(move || cleanup_http_temp_files(&ids)).await;
-    Ok(())
-}
-
-async fn clear_verdicts_precisely(db: &Database, threat_level: Option<&str>) -> anyhow::Result<()> {
-    let mut tx = db.pool().begin().await?;
-
-    if let Some(threat_level) = threat_level {
-        delete_verdict_linked_rows(&mut tx, threat_level).await?;
-        execute_tx(
-            &mut tx,
-            "DELETE FROM security_verdicts WHERE threat_level = $1",
-            Some(threat_level),
-        )
-        .await?;
-    } else {
-        execute_tx(&mut tx, "DELETE FROM security_module_results", None).await?;
-        execute_tx(
-            &mut tx,
-            "DELETE FROM security_feedback WHERE verdict_id IS NOT NULL",
-            None,
-        )
-        .await?;
-        execute_tx(&mut tx, "DELETE FROM security_alerts", None).await?;
-        execute_tx(
-            &mut tx,
-            "DELETE FROM quarantine WHERE verdict_id IS NOT NULL",
-            None,
-        )
-        .await?;
-        execute_tx(
-            &mut tx,
-            "DELETE FROM training_samples WHERE verdict_id IS NOT NULL",
-            None,
-        )
-        .await?;
-        execute_tx(&mut tx, "DELETE FROM security_verdicts", None).await?;
+    let mut http_temp_ids = Vec::new();
+    if let HistoryTarget::Sessions(cutoff) = target {
+        http_temp_ids = clear_http_session_data(&mut tx, cutoff.as_deref()).await?;
+        execute_tx(&mut tx, "DELETE FROM security_threat_scenes", None).await?;
+        counts.sessions = sqlx::query(
+            "DELETE FROM sessions s WHERE ($1::TEXT IS NULL OR s.started_at < $1)
+             AND NOT EXISTS (SELECT 1 FROM pg_temp.clear_protected_mail p WHERE p.session_id = s.id)",
+        ).bind(cutoff.as_deref()).execute(&mut *tx).await?.rows_affected();
     }
-
     tx.commit().await?;
-    Ok(())
-}
-
-async fn clear_all_session_and_security_data(db: &Database) -> anyhow::Result<()> {
-    let mut tx = db.pool().begin().await?;
-    let http_temp_ids = clear_http_session_data(&mut tx, None).await?;
-    clear_all_session_and_security_rows(&mut tx).await?;
-    execute_tx(&mut tx, "DELETE FROM sessions", None).await?;
-    tx.commit().await?;
-    // SEC-M01: avoid blocking the async runtime with std::fs operations
-    let ids = http_temp_ids;
-    let _ = tokio::task::spawn_blocking(move || cleanup_http_temp_files(&ids)).await;
-    Ok(())
-}
-
-async fn clear_all_session_and_security_rows(
-    tx: &mut Transaction<'_, Postgres>,
-) -> anyhow::Result<()> {
-    execute_tx(tx, "DELETE FROM security_module_results", None).await?;
-    execute_tx(tx, "DELETE FROM security_feedback", None).await?;
-    execute_tx(tx, "DELETE FROM security_alerts", None).await?;
-    execute_tx(tx, "DELETE FROM quarantine", None).await?;
-    execute_tx(tx, "DELETE FROM security_threat_scenes", None).await?;
-    execute_tx(tx, "DELETE FROM training_samples", None).await?;
-    execute_tx(tx, "DELETE FROM security_verdicts", None).await?;
-    Ok(())
+    if !http_temp_ids.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || cleanup_http_temp_files(&http_temp_ids)).await;
+    }
+    Ok(counts)
 }
 
 async fn clear_http_session_data(
@@ -690,122 +698,16 @@ async fn clear_http_session_data(
     Ok(doomed_ids)
 }
 
-async fn delete_session_linked_rows(
-    tx: &mut Transaction<'_, Postgres>,
-    cutoff: &str,
-) -> anyhow::Result<()> {
-    execute_tx(
-        tx,
-        "DELETE FROM security_module_results \
-         WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            OR verdict_id IN ( \
-                SELECT id FROM security_verdicts \
-                WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            )",
-        Some(cutoff),
-    )
-    .await?;
-    execute_tx(
-        tx,
-        "DELETE FROM security_feedback \
-         WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            OR verdict_id IN ( \
-                SELECT id FROM security_verdicts \
-                WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            )",
-        Some(cutoff),
-    )
-    .await?;
-    execute_tx(
-        tx,
-        "DELETE FROM security_alerts \
-         WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            OR verdict_id IN ( \
-                SELECT id FROM security_verdicts \
-                WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            )",
-        Some(cutoff),
-    )
-    .await?;
-    execute_tx(
-        tx,
-        "DELETE FROM quarantine \
-         WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            OR verdict_id IN ( \
-                SELECT id FROM security_verdicts \
-                WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            )",
-        Some(cutoff),
-    )
-    .await?;
-    execute_tx(
-        tx,
-        "DELETE FROM training_samples \
-         WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            OR verdict_id IN ( \
-                SELECT id FROM security_verdicts \
-                WHERE session_id IN (SELECT id FROM sessions WHERE started_at < $1) \
-            )",
-        Some(cutoff),
-    )
-    .await?;
-    execute_tx(tx, "DELETE FROM security_threat_scenes", None).await?;
-    Ok(())
-}
-
-async fn delete_verdict_linked_rows(
-    tx: &mut Transaction<'_, Postgres>,
-    threat_level: &str,
-) -> anyhow::Result<()> {
-    execute_tx(
-        tx,
-        "DELETE FROM security_module_results \
-         WHERE verdict_id IN (SELECT id FROM security_verdicts WHERE threat_level = $1)",
-        Some(threat_level),
-    )
-    .await?;
-    execute_tx(
-        tx,
-        "DELETE FROM security_feedback \
-         WHERE verdict_id IN (SELECT id FROM security_verdicts WHERE threat_level = $1)",
-        Some(threat_level),
-    )
-    .await?;
-    execute_tx(
-        tx,
-        "DELETE FROM security_alerts \
-         WHERE verdict_id IN (SELECT id FROM security_verdicts WHERE threat_level = $1)",
-        Some(threat_level),
-    )
-    .await?;
-    execute_tx(
-        tx,
-        "DELETE FROM quarantine \
-         WHERE verdict_id IN (SELECT id FROM security_verdicts WHERE threat_level = $1)",
-        Some(threat_level),
-    )
-    .await?;
-    execute_tx(
-        tx,
-        "DELETE FROM training_samples \
-         WHERE verdict_id IN (SELECT id FROM security_verdicts WHERE threat_level = $1)",
-        Some(threat_level),
-    )
-    .await?;
-    Ok(())
-}
-
 async fn execute_tx(
     tx: &mut Transaction<'_, Postgres>,
     sql: &str,
     bind_value: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
     if let Some(bind_value) = bind_value {
         query = query.bind(bind_value);
     }
-    query.execute(&mut **tx).await?;
-    Ok(())
+    Ok(query.execute(&mut **tx).await?.rows_affected())
 }
 
 fn cleanup_http_temp_files(ids: &[String]) {

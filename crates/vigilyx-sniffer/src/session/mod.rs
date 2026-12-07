@@ -15,12 +15,14 @@
 mod cleanup;
 mod http_helpers;
 mod http_parse;
+mod mail_retrieval;
 mod rate_limit;
 mod sid_mapping;
 mod smtp_diag;
 mod smtp_process;
 mod smtp_relay;
 mod stats;
+mod tcp_generation;
 mod types;
 
 use crate::capture::RawpacketInfo;
@@ -52,7 +54,7 @@ pub use types::{CompactIp, SessionKey, Sessiondata};
 
 // http_helpers functions are used by http_parse.rs (imported there directly)
 use rate_limit::IpRateLimitEntry;
-use smtp_relay::SmtpRelayCorrelationProbe;
+use smtp_relay::{RecentFirstHops, SmtpRelayCorrelationProbe};
 use types::SidUserEntry;
 
 // Processing result enum (Avoid unnecessary cloning)
@@ -133,6 +135,7 @@ pub struct ShardedSessionManager {
     pub(super) completed_email_queue: SegQueue<EmailSession>,
     /// Post-restore relay-hop probes that are correlated outside the DashMap session lock.
     pub(super) smtp_relay_diag_queue: SegQueue<SmtpRelayCorrelationProbe>,
+    smtp_first_hops: std::sync::Mutex<RecentFirstHops>,
     /// HTTP SessionQueue (dataSecuritydetect, From HTTP Stream MediumExtract)
     pub(super) http_session_queue: SegQueue<HttpSession>,
     /// HTTP SessionQueueWhenfirstdepth (HTTP_SESSION_QUEUE_CAPACITY Capacitylimit)
@@ -181,6 +184,7 @@ impl ShardedSessionManager {
             completed_email_queue: SegQueue::new(),
             // SMTP relay-hop diagnostics queue
             smtp_relay_diag_queue: SegQueue::new(),
+            smtp_first_hops: std::sync::Mutex::default(),
             // HTTP dataSecuritySessionQueue
             http_session_queue: SegQueue::new(),
             http_queue_len: AtomicU64::new(0),
@@ -204,6 +208,8 @@ impl ShardedSessionManager {
         session_data.last_packet_tcp_flags = packet.tcp_flags;
         session_data.last_packet_seq = packet.tcp_seq;
         session_data.last_packet_payload_len = packet.payload.len();
+        session_data.client_tcp_closed |= Self::closes_half(packet, Direction::Outbound);
+        session_data.server_tcp_closed |= Self::closes_half(packet, Direction::Inbound);
     }
 
     #[inline]
@@ -395,6 +401,12 @@ impl ShardedSessionManager {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
+        if Self::is_initial_client_syn(packet)
+            && let Some(result) = self.reopen_retained_tuple(&key, packet, command, now, worker_id)
+        {
+            return result;
+        }
+
         // path: CheckSessionwhetherstored
         if let Some(mut session_ref) = self.sessions.get_mut(&key) {
             // Update found an existing session
@@ -529,13 +541,7 @@ impl ShardedSessionManager {
             return ProcessResult::Rejected;
         }
 
-        if self
-            .session_slots
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < MAX_SESSIONS).then_some(current + 1)
-            })
-            .is_err()
-        {
+        if !self.try_reserve_session_slot() {
             if let Some(entry) = self.ip_rate_limits.get(&client_ip) {
                 let _ = entry.new_session_count.fetch_update(
                     Ordering::Relaxed,
@@ -567,112 +573,7 @@ impl ShardedSessionManager {
                 // ofNewSession - UpdateStatistics
                 let mut session_entry = vacant.insert(session_data);
 
-                self.stats
-                    .total
-                    .total_sessions
-                    .fetch_add(1, Ordering::Relaxed);
-                self.stats
-                    .active
-                    .active_sessions
-                    .fetch_add(1, Ordering::Relaxed);
-
-                match packet.protocol {
-                    Protocol::Smtp => {
-                        self.stats
-                            .protocol
-                            .smtp_sessions
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Protocol::Pop3 => {
-                        self.stats
-                            .protocol
-                            .pop3_sessions
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Protocol::Imap => {
-                        self.stats
-                            .protocol
-                            .imap_sessions
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Protocol::Http => {
-                        self.stats
-                            .http_pipeline
-                            .http_connections_created
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
-                }
-
-                info!(
-                    "NewSession: {} | {} -> {}:{} | {}{}",
-                    session_entry.session.id,
-                    session_entry.session.client_ip,
-                    session_entry.session.server_ip,
-                    session_entry.session.server_port,
-                    session_entry.session.protocol,
-                    if session_entry.session.content.is_encrypted {
-                        " [Encrypt]"
-                    } else {
-                        ""
-                    }
-                );
-                if packet.protocol == Protocol::Smtp && session_entry.created_without_syn {
-                    self.stats
-                        .smtp_pipeline
-                        .smtp_sessions_created_without_syn
-                        .fetch_add(1, Ordering::Relaxed);
-                    warn!(
-                        session_id = %session_entry.session.id,
-                        owner_worker_id = ?session_entry.owner_worker_id,
-                        client_ip = %session_entry.session.client_ip,
-                        client_port = session_entry.session.client_port,
-                        server_ip = %session_entry.session.server_ip,
-                        server_port = session_entry.session.server_port,
-                        direction = ?packet.direction,
-                        first_seq = packet.tcp_seq,
-                        first_payload_len = packet.payload.len(),
-                        first_tcp_flags = packet.tcp_flags,
-                        "SMTP session created without seeing SYN; capture may have started mid-stream"
-                    );
-                }
-
-                // SMTP dataParse (UseState machineAnd SIMD)
-                if packet.protocol == Protocol::Smtp {
-                    // SMTP Command session content
-                    if let Some(ref cmd) = command
-                        && session_entry.session.content.smtp_dialog.len() < MAX_SMTP_DIALOG_ENTRIES
-                    {
-                        session_entry
-                            .session
-                            .content
-                            .smtp_dialog
-                            .push(SmtpDialogEntry {
-                                direction: packet.direction,
-                                command: cmd.to_string(),
-                                size: packet.payload.len(),
-                                timestamp: chrono::Utc::now(),
-                            });
-                    }
-                    self.parse_smtp_data_simd(&mut session_entry, packet, command, now);
-                }
-
-                // HTTP Login detection
-                if packet.protocol == Protocol::Http {
-                    self.parse_http_login(&mut session_entry, packet);
-                    // Symmetric with the existing-session path: the very first
-                    // packet of a connection must also feed the data-security
-                    // stream reassembly, otherwise its bytes are lost.
-                    self.parse_http_data_security(&mut session_entry, packet);
-                }
-
-                // F2: POP3/IMAP mail-retrieval coverage-gap signal
-                if matches!(packet.protocol, Protocol::Pop3 | Protocol::Imap) {
-                    self.observe_mail_retrieval(&mut session_entry, packet);
-                }
-
-                // ReturnNewSession (Need/Require,Butonly NewSession Occur)
-                ProcessResult::New(session_entry.session.clone())
+                self.start_admitted_session(&mut session_entry, packet, command, now)
             }
             Entry::Occupied(occupied) => {
                 self.session_slots.fetch_sub(1, Ordering::AcqRel);
@@ -715,6 +616,122 @@ impl ShardedSessionManager {
                 ProcessResult::Existing
             }
         }
+    }
+
+    #[cold]
+    fn start_admitted_session(
+        &self,
+        session_entry: &mut Sessiondata,
+        packet: &RawpacketInfo,
+        command: Option<&str>,
+        now: Instant,
+    ) -> ProcessResult {
+        self.stats
+            .total
+            .total_sessions
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .active
+            .active_sessions
+            .fetch_add(1, Ordering::Relaxed);
+
+        match packet.protocol {
+            Protocol::Smtp => {
+                self.stats
+                    .protocol
+                    .smtp_sessions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Protocol::Pop3 => {
+                self.stats
+                    .protocol
+                    .pop3_sessions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Protocol::Imap => {
+                self.stats
+                    .protocol
+                    .imap_sessions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Protocol::Http => {
+                self.stats
+                    .http_pipeline
+                    .http_connections_created
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+
+        info!(
+            "NewSession: {} | {} -> {}:{} | {}{}",
+            session_entry.session.id,
+            session_entry.session.client_ip,
+            session_entry.session.server_ip,
+            session_entry.session.server_port,
+            session_entry.session.protocol,
+            if session_entry.session.content.is_encrypted {
+                " [Encrypt]"
+            } else {
+                ""
+            }
+        );
+        if packet.protocol == Protocol::Smtp && session_entry.created_without_syn {
+            self.stats
+                .smtp_pipeline
+                .smtp_sessions_created_without_syn
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                session_id = %session_entry.session.id,
+                owner_worker_id = ?session_entry.owner_worker_id,
+                client_ip = %session_entry.session.client_ip,
+                client_port = session_entry.session.client_port,
+                server_ip = %session_entry.session.server_ip,
+                server_port = session_entry.session.server_port,
+                direction = ?packet.direction,
+                first_seq = packet.tcp_seq,
+                first_payload_len = packet.payload.len(),
+                first_tcp_flags = packet.tcp_flags,
+                "SMTP session created without seeing SYN; capture may have started mid-stream"
+            );
+        }
+
+        // SMTP dataParse (UseState machineAnd SIMD)
+        if packet.protocol == Protocol::Smtp {
+            // SMTP Command session content
+            if let Some(cmd) = command
+                && session_entry.session.content.smtp_dialog.len() < MAX_SMTP_DIALOG_ENTRIES
+            {
+                session_entry
+                    .session
+                    .content
+                    .smtp_dialog
+                    .push(SmtpDialogEntry {
+                        direction: packet.direction,
+                        command: cmd.to_string(),
+                        size: packet.payload.len(),
+                        timestamp: chrono::Utc::now(),
+                    });
+            }
+            self.parse_smtp_data_simd(session_entry, packet, command, now);
+        }
+
+        // HTTP Login detection
+        if packet.protocol == Protocol::Http {
+            self.parse_http_login(session_entry, packet);
+            // Symmetric with the existing-session path: the very first
+            // packet of a connection must also feed the data-security
+            // stream reassembly, otherwise its bytes are lost.
+            self.parse_http_data_security(session_entry, packet);
+        }
+
+        // F2: POP3/IMAP mail-retrieval coverage-gap signal
+        if matches!(packet.protocol, Protocol::Pop3 | Protocol::Imap) {
+            self.observe_mail_retrieval(session_entry, packet);
+        }
+
+        // ReturnNewSession (Need/Require,Butonly NewSession Occur)
+        ProcessResult::New(session_entry.session.clone())
     }
 
     /// CreateNewSessiondata
@@ -794,8 +811,10 @@ impl ShardedSessionManager {
             client_gap_logged_bytes: 0,
             server_gap_logged_bytes: 0,
             active_counter_open: true,
-            client_tcp_closed: false,
-            server_tcp_closed: false,
+            client_tcp_closed: Self::closes_half(packet, Direction::Outbound),
+            server_tcp_closed: Self::closes_half(packet, Direction::Inbound),
+            client_syn_seq: Self::is_initial_client_syn(packet).then_some(packet.tcp_seq),
+            retired_client_syns: Default::default(),
             created_without_syn,
             owner_worker_id: None,
             last_worker_id: None,
@@ -810,6 +829,7 @@ impl ShardedSessionManager {
             stream_buffers_evicted: false,
             http_desynced: false,
             mail_retrieval_seen: false,
+            retrieval_commands: None,
             protocol_anomaly_marked: false,
         }
     }
@@ -877,67 +897,6 @@ impl ShardedSessionManager {
         self.http_queue_len.load(Ordering::Relaxed)
     }
 
-    /// F2: cleartext POP3 `RETR` / IMAP `FETCH BODY[]` transfer detection.
-    ///
-    /// The sniffer never reassembles or analyzes mail content for POP3/IMAP —
-    /// without this marker the full message bytes crossing the sensor produced
-    /// neither a verdict nor any signal. On first observation the session gets
-    /// an `inspection:` coverage-gap reason (engine turns it into a verdict +
-    /// P3 alert via the post-verdict incomplete-inspection path).
-    pub(super) fn observe_mail_retrieval(
-        &self,
-        session_data: &mut Sessiondata,
-        packet: &RawpacketInfo,
-    ) {
-        if session_data.mail_retrieval_seen
-            || packet.direction != Direction::Outbound
-            || packet.payload.is_empty()
-            || session_data.session.content.is_encrypted
-        {
-            return;
-        }
-        // Commands are short; scanning the first 8KB of a client payload is
-        // enough to catch RETR / FETCH even with pipelining.
-        let scan_len = packet.payload.len().min(8192);
-        let Some(head) = packet.payload.get(..scan_len) else {
-            return;
-        };
-        let seen = match packet.protocol {
-            Protocol::Pop3 => pop3_retr_observed(head),
-            Protocol::Imap => imap_body_fetch_observed(head),
-            _ => false,
-        };
-        if !seen {
-            return;
-        }
-        session_data.mail_retrieval_seen = true;
-        let tag = match packet.protocol {
-            Protocol::Pop3 => {
-                self.stats
-                    .security
-                    .pop3_content_gap_total
-                    .fetch_add(1, Ordering::Relaxed);
-                "pop3_retr_content_not_analyzed"
-            }
-            _ => {
-                self.stats
-                    .security
-                    .imap_content_gap_total
-                    .fetch_add(1, Ordering::Relaxed);
-                "imap_fetch_body_content_not_analyzed"
-            }
-        };
-        Self::merge_inspection_reason(&mut session_data.session.error_reason, tag);
-        self.mark_session_dirty(&mut session_data.dirty, &session_data.key);
-        warn!(
-            session_id = %session_data.session.id,
-            protocol = %session_data.session.protocol,
-            client_ip = %session_data.session.client_ip,
-            server_ip = %session_data.session.server_ip,
-            "cleartext mail retrieval observed; message content is NOT analyzed (coverage gap)"
-        );
-    }
-
     /// Called from stream-buffer error paths (DashMap guard held): only record
     /// the pressure here; the actual eviction runs in the worker loop where no
     /// session locks are held.
@@ -955,55 +914,6 @@ impl Default for ShardedSessionManager {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// POP3: true when any command line in the client payload is a `RETR`
-/// request (full-message retrieval). Case-insensitive per RFC 1939.
-fn pop3_retr_observed(payload: &[u8]) -> bool {
-    payload.split(|&b| b == b'\n').any(|line| {
-        match line.get(..4) {
-            Some(cmd) => {
-                cmd.eq_ignore_ascii_case(b"RETR")
-                    // Require a separator after the verb so that e.g. a line
-                    // starting with "RETURN" is not misread.
-                    && matches!(line.get(4), Some(b' ' | b'\t' | b'\r'))
-            }
-            None => false,
-        }
-    })
-}
-
-/// IMAP: true when any command line requests message body content:
-/// `FETCH ... BODY[]` / `BODY.PEEK[]` / `BODY[TEXT]` / bare `RFC822` /
-/// `RFC822.TEXT` (RFC 3501). `RFC822.SIZE` / `RFC822.HEADER` carry no body.
-fn imap_body_fetch_observed(payload: &[u8]) -> bool {
-    payload.split(|&b| b == b'\n').any(|line| {
-        let line = if line.len() > 4096 {
-            line.get(..4096).unwrap_or(line)
-        } else {
-            line
-        };
-        // Lossy-decode to a string so the substring checks below type-check;
-        // IMAP command keywords are ASCII so the lossy replacement is inert.
-        let upper = String::from_utf8_lossy(line).to_ascii_uppercase();
-        if !upper.contains("FETCH") {
-            return false;
-        }
-        if upper.contains("BODY[]")
-            || upper.contains("BODY.PEEK[]")
-            || upper.contains("BODY[TEXT]")
-            || upper.contains("BODY.PEEK[TEXT]")
-        {
-            return true;
-        }
-        if let Some(idx) = upper.find("RFC822") {
-            let after = upper.get(idx + 6..).unwrap_or("");
-            if after.is_empty() || !after.starts_with('.') || after.starts_with(".TEXT") {
-                return true;
-            }
-        }
-        false
-    })
 }
 
 #[cfg(test)]

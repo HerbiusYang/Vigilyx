@@ -108,38 +108,18 @@ impl SecurityModule for SandboxScanModule {
         let start = Instant::now();
         let attachments = &ctx.session.content.attachments;
 
-        if attachments.is_empty() {
+        let eligible = || {
+            attachments
+                .iter()
+                .filter(|attachment| needs_sandbox(&attachment.filename))
+        };
+        let eligible_count = eligible().count();
+        if eligible_count == 0 {
             return Ok(ModuleResult::not_applicable(
                 &self.meta.id,
                 &self.meta.name,
                 self.meta.pillar,
-                "无Attachment，hopsSandboxAnalyze",
-                start.elapsed().as_millis() as u64,
-            ));
-        }
-
-        // Need/RequireSandboxAnalyzeofAttachment
-        let candidates: Vec<_> = attachments
-            .iter()
-            .filter(|att| {
-                let filename = &att.filename;
-                let has_content = att.content_base64.is_some();
-                let size_ok = att
-                    .content_base64
-                    .as_ref()
-                    .map(|c| c.len() * 3 / 4 <= MAX_ATTACHMENT_SIZE)
-                    .unwrap_or(false);
-                needs_sandbox(filename) && has_content && size_ok
-            })
-            .take(MAX_ATTACHMENTS_PER_EMAIL)
-            .collect();
-
-        if candidates.is_empty() {
-            return Ok(ModuleResult::not_applicable(
-                &self.meta.id,
-                &self.meta.name,
-                self.meta.pillar,
-                "无HighRiskAttachmentNeed/RequireSandboxAnalyze",
+                "No attachments of a type covered by the sandbox",
                 start.elapsed().as_millis() as u64,
             ));
         }
@@ -148,21 +128,29 @@ impl SecurityModule for SandboxScanModule {
         let mut all_evidence = Vec::new();
         let mut all_categories = Vec::new();
         let mut all_reports = Vec::new();
+        let mut attempted_count = 0;
+        let mut failed_count = 0;
 
-        for att in &candidates {
+        for att in eligible() {
+            if attempted_count == MAX_ATTACHMENTS_PER_EMAIL {
+                break;
+            }
             let filename = &att.filename;
-            let b64 = match att.content_base64.as_deref() {
-                Some(s) => s,
-                None => continue,
+            if att.size > MAX_ATTACHMENT_SIZE {
+                continue;
+            }
+            let data = att
+                .content_base64
+                .as_deref()
+                .and_then(|content| decode_base64_bytes_limited(content, MAX_ATTACHMENT_SIZE));
+            let Some(data) = data.filter(|data| !data.is_empty()) else {
+                debug!(
+                    filename,
+                    "Sandbox attachment bytes are missing or cannot be decoded"
+                );
+                continue;
             };
-
-            let data = match decode_base64_bytes_limited(b64, MAX_ATTACHMENT_SIZE) {
-                Some(d) if !d.is_empty() => d,
-                _ => {
-                    debug!(filename, "Sandbox: AttachmentDecodeFailed，hops");
-                    continue;
-                }
-            };
+            attempted_count += 1;
 
             let sha256 = compute_sha256(&data);
             info!(filename, sha256 = %sha256, size = data.len(), "Sandbox: 提交AttachmentAnalyze");
@@ -218,6 +206,7 @@ impl SecurityModule for SandboxScanModule {
                     all_reports.push(report);
                 }
                 Err(e) => {
+                    failed_count += 1;
                     warn!(filename, error = %e, "SandboxAnalyzeFailed");
                     all_evidence.push(Evidence {
                         description: format!("SandboxAnalyze {} Failed: {}", filename, e),
@@ -229,74 +218,49 @@ impl SecurityModule for SandboxScanModule {
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
-
-        // F01 fix: If sandbox was unavailable / all analyses failed, return
-        // scan_incomplete with non-zero suspicion instead of not_applicable.
-        // High-risk attachments that bypass sandbox represent unknown risk
-        // (CWE-636 fail-open prevention).
-        if all_reports.is_empty() {
+        let reports_count = all_reports.len();
+        let incomplete = reports_count < eligible_count;
+        if incomplete {
+            all_categories.push("scan_incomplete".into());
             warn!(
-                module = "sandbox_scan",
-                candidates = candidates.len(),
-                "Sandbox unavailable — all analyses failed, marking as incomplete"
+                eligible_count,
+                reports_count, failed_count, "Sandbox did not analyze every eligible attachment"
             );
-            return Ok(ModuleResult {
-                module_id: self.meta.id.clone(),
-                module_name: self.meta.name.clone(),
-                pillar: self.meta.pillar,
-                threat_level: ThreatLevel::Low,
-                confidence: 0.10,
-                categories: vec!["scan_incomplete".to_string()],
-                summary: format!(
-                    "Sandbox analysis could not be completed — {} high-risk attachment(s) not analyzed",
-                    candidates.len()
-                ),
-                evidence: all_evidence,
-                details: serde_json::json!({
-                    "scan_status": "incomplete",
-                    "reason": "sandbox_unavailable",
-                    "candidates_count": candidates.len(),
-                    "reports_count": 0,
-                }),
-                duration_ms,
-                analyzed_at: Utc::now(),
-                bpa: Some(vigilyx_core::security::Bpa::new(0.08, 0.0, 0.92)),
-                engine_id: Some("content_analysis".to_string()),
-            });
         }
-
         all_categories.sort();
         all_categories.dedup();
 
         let threat_level = score_to_threat_level(max_score);
-        // CAPEv2 score 0-10 -> confidence Mapping
         let confidence = if max_score >= 8.0 {
             0.95
         } else if max_score >= 6.0 {
             0.85
         } else if max_score >= 4.0 {
             0.75
+        } else if incomplete && threat_level == ThreatLevel::Safe {
+            // Missing reports are neither safe nor malicious evidence.
+            0.0
         } else {
             0.60
         };
-
-        if threat_level == ThreatLevel::Safe {
+        let summary = format!(
+            "Sandbox analyzed {reports_count}/{eligible_count} eligible attachments; highest score {max_score:.1}/10"
+        );
+        if !incomplete && threat_level == ThreatLevel::Safe {
             return Ok(ModuleResult::safe_analyzed(
                 &self.meta.id,
                 &self.meta.name,
                 self.meta.pillar,
-                &format!(
-                    "SandboxAnalyzecomplete: {}/{} Attachment, 最High score={:.1}",
-                    all_reports.len(),
-                    candidates.len(),
-                    max_score
-                ),
+                &summary,
                 duration_ms,
             ));
         }
 
-        let bpa = crate::bpa::Bpa::from_score_confidence(max_score / 10.0, confidence);
-
+        let bpa = if incomplete && threat_level == ThreatLevel::Safe {
+            crate::bpa::Bpa::new(0.0, 0.0, 1.0)
+        } else {
+            crate::bpa::Bpa::from_score_confidence(max_score / 10.0, confidence)
+        };
         Ok(ModuleResult {
             module_id: self.meta.id.clone(),
             module_name: self.meta.name.clone(),
@@ -304,24 +268,18 @@ impl SecurityModule for SandboxScanModule {
             threat_level,
             confidence,
             categories: all_categories,
-            summary: format!(
-                "SandboxDetectedMaliciousline : score={:.1}/10, Sign={}, 家族={}",
-                max_score,
-                all_reports
-                    .iter()
-                    .map(|r| r.signatures.len())
-                    .sum::<usize>(),
-                all_reports
-                    .iter()
-                    .filter_map(|r| r.malfamily.as_deref())
-                    .next()
-                    .unwrap_or("unknown"),
-            ),
+            summary,
             evidence: all_evidence,
             details: serde_json::json!({
+                "scan_status": if incomplete { "incomplete" } else { "complete" },
+                "reason": if failed_count > 0 { Some("sandbox_unavailable") } else { None },
                 "reports": all_reports,
                 "max_score": max_score,
-                "attachments_analyzed": all_reports.len(),
+                "attachments_analyzed": reports_count,
+                "candidates_count": eligible_count,
+                "reports_count": reports_count,
+                "attachments_skipped": eligible_count - attempted_count,
+                "attachments_failed": failed_count,
             }),
             duration_ms,
             analyzed_at: Utc::now(),
@@ -334,6 +292,131 @@ impl SecurityModule for SandboxScanModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+    use vigilyx_core::models::{EmailAttachment, EmailSession, Protocol};
+
+    fn attachment(filename: &str, size: usize, encoded: Option<&str>) -> EmailAttachment {
+        EmailAttachment {
+            filename: filename.into(),
+            content_type: "application/octet-stream".into(),
+            size,
+            hash: String::new(),
+            content_base64: encoded.map(str::to_string),
+        }
+    }
+
+    fn context(attachments: Vec<EmailAttachment>) -> SecurityContext {
+        let mut session = EmailSession::new(
+            Protocol::Smtp,
+            "127.0.0.1".into(),
+            42_000,
+            "127.0.0.1".into(),
+            25,
+        );
+        session.content.attachments = attachments;
+        SecurityContext::new(Arc::new(session))
+    }
+
+    #[tokio::test]
+    async fn missing_oversize_and_invalid_attachment_bytes_leave_coverage_incomplete() {
+        let scanner =
+            SandboxScanModule::new(Arc::new(SandboxClient::new("http://127.0.0.1:0", None)));
+        let ctx = context(vec![
+            attachment("missing.pdf", 5, None),
+            attachment("large.pdf", MAX_ATTACHMENT_SIZE + 1, Some("aGVsbG8=")),
+            attachment("broken.pdf", 5, Some("not base64!")),
+            attachment("ignored.txt", 5, None),
+        ]);
+        let result = scanner.analyze(&ctx).await.unwrap();
+        assert_eq!(result.threat_level, ThreatLevel::Safe);
+        assert_eq!(result.confidence, 0.0);
+        assert!(
+            result
+                .categories
+                .iter()
+                .any(|category| category == "scan_incomplete")
+        );
+        assert_eq!(result.details["candidates_count"], 3);
+        assert_eq!(result.details["attachments_skipped"], 3);
+        assert_eq!(result.details["reports_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn partial_sandbox_reports_preserve_threat_evidence_and_mark_missing_coverage() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let good = compute_sha256(b"hello");
+        let responding = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (socket, _) = server.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut request_line = String::new();
+                stream.read_line(&mut request_line).await.unwrap();
+                let path = request_line.split_whitespace().nth(1).unwrap();
+                let (status, body) = if path == "/apiv2/tasks/report/42/" {
+                    ("200 OK", r#"{"info":{"score":9.0}}"#)
+                } else if path.contains("/tasks/search/") && path.contains(&good) {
+                    ("200 OK", r#"{"data":[{"id":42}]}"#)
+                } else if path.contains("/tasks/search/") {
+                    ("404 Not Found", "{}")
+                } else if path == "/apiv2/tasks/create/file/" {
+                    ("503 Service Unavailable", "{}")
+                } else {
+                    panic!("unexpected test CAPE request: {request_line}");
+                };
+                loop {
+                    let mut header = String::new();
+                    stream.read_line(&mut header).await.unwrap();
+                    if header.is_empty() || header == "\r\n" {
+                        break;
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let scanner = SandboxScanModule::new(Arc::new(SandboxClient::new(
+            &format!("http://{address}"),
+            None,
+        )));
+        let ctx = context(vec![
+            attachment("supported1.pdf", 5, Some("aGVsbG8=")),
+            attachment("supported2.pdf", 5, Some("d29ybGQ=")),
+            attachment("supported3.pdf", 5, Some("aGVsbG8=")),
+            attachment("over-cap.pdf", 5, Some("aGVsbG8=")),
+        ]);
+        let result = timeout(Duration::from_secs(5), scanner.analyze(&ctx))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), responding)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.threat_level, ThreatLevel::Critical);
+        assert!(
+            result
+                .categories
+                .iter()
+                .any(|category| category == "sandbox_malicious")
+        );
+        assert!(
+            result
+                .categories
+                .iter()
+                .any(|category| category == "scan_incomplete")
+        );
+        assert_eq!(result.details["candidates_count"], 4);
+        assert_eq!(result.details["reports_count"], 2);
+        assert_eq!(result.details["attachments_skipped"], 1);
+        assert_eq!(result.details["attachments_failed"], 1);
+    }
 
     #[test]
     fn test_needs_sandbox() {

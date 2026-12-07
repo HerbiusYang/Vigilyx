@@ -1,6 +1,9 @@
 //! SMTP multi-hop relay correlation diagnostics.
 
 use super::*;
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, VecDeque};
 use tracing::warn;
 use vigilyx_core::{EmailSession, Protocol, SessionStatus};
 
@@ -11,6 +14,62 @@ pub(super) const SMTP_FIRST_HOP_CLIENT_IP: &str = "10.1.246.40";
 pub(super) const SMTP_FIRST_HOP_SERVER_IP: &str = "10.1.246.41";
 pub(super) const SMTP_SECOND_HOP_CLIENT_IP: &str = "10.1.246.41";
 pub(super) const SMTP_SECOND_HOP_SERVER_IP: &str = "10.7.126.68";
+
+// Keep only a fixed-size digest and the observed interval for each restored
+// first hop. One Message-ID may legitimately have multiple disjoint intervals.
+type FirstHopRecord = ([u8; 32], DateTime<Utc>, DateTime<Utc>);
+const MAX_RECENT_FIRST_HOPS: usize = 16_384;
+
+#[derive(Default)]
+pub(super) struct RecentFirstHops {
+    intervals: BTreeSet<FirstHopRecord>,
+    arrivals: VecDeque<(Instant, FirstHopRecord)>,
+}
+
+impl RecentFirstHops {
+    fn pop_oldest(&mut self) {
+        if let Some((_, record)) = self.arrivals.pop_front() {
+            self.intervals.remove(&record);
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        let retention = Duration::from_secs(SMTP_RELAY_CORRELATION_WINDOW_SECS as u64);
+        while self
+            .arrivals
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > retention)
+        {
+            self.pop_oldest();
+        }
+    }
+
+    fn record(&mut self, record: FirstHopRecord) {
+        let now = Instant::now();
+        self.expire(now);
+        if self.intervals.insert(record) {
+            if self.arrivals.len() == MAX_RECENT_FIRST_HOPS {
+                self.pop_oldest();
+            }
+            self.arrivals.push_back((now, record));
+        }
+    }
+
+    fn matches(
+        &mut self,
+        digest: [u8; 32],
+        probe_start: DateTime<Utc>,
+        window_start: DateTime<Utc>,
+    ) -> bool {
+        self.expire(Instant::now());
+        // Apply the same start/last-packet bounds as the live session scan.
+        let first = (digest, DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MIN_UTC);
+        let last = (digest, probe_start, DateTime::<Utc>::MAX_UTC);
+        self.intervals
+            .range(first..=last)
+            .any(|(_, _, last_packet)| *last_packet >= window_start)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct SmtpRelayCorrelationProbe {
@@ -128,20 +187,33 @@ impl ShardedSessionManager {
         }
     }
 
-    pub(super) fn enqueue_smtp_relay_probe(&self, session_data: &Sessiondata, message_id: String) {
-        if !Self::is_smtp_second_hop(&session_data.session) {
+    pub(super) fn observe_smtp_relay_restore(
+        &self,
+        session: &EmailSession,
+        last_packet_at: DateTime<Utc>,
+        message_id: String,
+    ) {
+        if Self::is_smtp_first_hop(session) {
+            let digest = Sha256::digest(message_id.as_bytes()).into();
+            self.smtp_first_hops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record((digest, session.started_at, last_packet_at));
+            return;
+        }
+        if !Self::is_smtp_second_hop(session) {
             return;
         }
 
         self.smtp_relay_diag_queue.push(SmtpRelayCorrelationProbe {
-            session_id: session_data.session.id.to_string(),
-            started_at: session_data.session.started_at,
-            client_ip: session_data.session.client_ip.clone(),
-            server_ip: session_data.session.server_ip.clone(),
+            session_id: session.id.to_string(),
+            started_at: session.started_at,
+            client_ip: session.client_ip.clone(),
+            server_ip: session.server_ip.clone(),
             message_id,
-            mail_from: session_data.session.mail_from.clone(),
-            rcpt_to: session_data.session.rcpt_to.clone(),
-            subject: session_data.session.subject.clone(),
+            mail_from: session.mail_from.clone(),
+            rcpt_to: session.rcpt_to.clone(),
+            subject: session.subject.clone(),
         });
     }
 
@@ -151,6 +223,16 @@ impl ShardedSessionManager {
     ) -> Option<SmtpRelayCorrelationIssue> {
         let window_start =
             probe.started_at - chrono::Duration::seconds(SMTP_RELAY_CORRELATION_WINDOW_SECS);
+        let digest = Sha256::digest(probe.message_id.as_bytes()).into();
+        let recent_match = || {
+            self.smtp_first_hops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .matches(digest, probe.started_at, window_start)
+        };
+        if recent_match() {
+            return None;
+        }
         let mut window_candidate_count = 0usize;
         let mut same_envelope_candidate_count = 0usize;
         let mut window_candidates = Vec::new();
@@ -192,6 +274,13 @@ impl ShardedSessionManager {
             }
         }
 
+        // Another worker can restore and roll its first-hop transaction
+        // while this fallback scans the live sessions. Release every map
+        // guard before consulting the index again.
+        if recent_match() {
+            return None;
+        }
+
         let kind = if same_envelope_candidate_count > 0 {
             SmtpRelayCorrelationIssueKind::SameEnvelopeFirstHopWithoutMatchingMessageId
         } else {
@@ -231,5 +320,29 @@ impl ShardedSessionManager {
                 "SMTP relay correlation miss after second-hop restore"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_first_hops_bound_and_expire_records() {
+        let mut history = RecentFirstHops::default();
+        let now = Utc::now();
+        for index in 0..=MAX_RECENT_FIRST_HOPS {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            history.record((digest, now, now));
+        }
+        assert_eq!(history.intervals.len(), MAX_RECENT_FIRST_HOPS);
+        assert_eq!(history.arrivals.len(), MAX_RECENT_FIRST_HOPS);
+        assert!(!history.matches([0; 32], now, now));
+        history.expire(
+            Instant::now() + Duration::from_secs(SMTP_RELAY_CORRELATION_WINDOW_SECS as u64 + 1),
+        );
+        assert!(history.intervals.is_empty());
+        assert!(history.arrivals.is_empty());
     }
 }

@@ -584,9 +584,22 @@ pub(super) fn apply_cluster_floors_and_caps_with_config(
         .any(|category| category == "invoice_fraud")
     {
         // `invoice_fraud` is a named obfuscated-invoice + off-platform-contact
-        // compound.  It is distinct from the non-threat `invoice_spam`
+        // compound. It is distinct from the lower-severity `invoice_spam`
         // observation and must remain at least Medium for inline quarantine.
         risk = risk.max(0.48);
+    }
+    if normalized
+        .scenario
+        .admitted_categories
+        .iter()
+        .any(|category| category == "domain_impersonation")
+        && identity >= 0.30
+        && !normalized.scenario.sender_alignment_verified
+    {
+        // A registered brand anchor with a random or lookalike
+        // sender label is an actionable identity finding. Keep it at Medium
+        // when authentication did not independently verify the sender.
+        risk = risk.max(0.40);
     }
     if normalized
         .scenario
@@ -629,22 +642,6 @@ pub(super) fn apply_cluster_floors_and_caps_with_config(
         // target/document and recipient-facing context have both matched.
         // Keep them at the named Medium floor so a single high-quality signal
         // is not diluted below quarantine by unrelated safe pillars.
-        risk = risk.max(0.40);
-    }
-    if normalized
-        .scenario
-        .admitted_categories
-        .iter()
-        .any(|category| category == "toad_callback_verb")
-        && normalized
-            .scenario
-            .admitted_categories
-            .iter()
-            .any(|category| category == "toad_phone_present")
-    {
-        // Callback verb + callable phone is the irreducible TOAD compound;
-        // urgency and brand cues are corroboration, not prerequisites for
-        // keeping this concrete social-engineering signal at Medium.
         risk = risk.max(0.40);
     }
     if normalized
@@ -956,18 +953,6 @@ pub(super) fn apply_cluster_floors_and_caps_with_config(
         // Generic PDF JavaScript and form/navigation actions are observations.
         // Only separately qualified script behavior or a Launch action gets
         // the active-payload floor needed to survive DS dilution.
-        risk = risk.max(0.48);
-    }
-    if normalized
-        .scenario
-        .admitted_categories
-        .iter()
-        .any(|category| category == "toad_combo")
-    {
-        // The TOAD module only emits this compound after callback language,
-        // a callable number, and urgency/brand context agree. Keep that
-        // named pure-text attack above the inline quarantine boundary without
-        // promoting ordinary phone signatures or callback words alone.
         risk = risk.max(0.48);
     }
     if normalized

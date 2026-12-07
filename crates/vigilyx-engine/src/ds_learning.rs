@@ -665,7 +665,7 @@ mod tests {
     fn duplicates_and_same_source_do_not_accumulate() {
         let one = item("a:x", Some("url:1"), 0.5);
         let other = item("a:x", Some("url:2"), 0.5);
-        let p = predict(&[one.clone()], &model()).unwrap();
+        let p = predict(std::slice::from_ref(&one), &model()).unwrap();
         let q = predict(&[one.clone(), one, other], &model()).unwrap();
         assert_eq!(p.bpa.b, q.bpa.b);
         assert_eq!(q.dependency_groups, 1);
@@ -734,7 +734,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(predict(&[i.clone()], &clean).unwrap().bpa.b < predict(&[i], &bad).unwrap().bpa.b);
+        assert!(
+            predict(std::slice::from_ref(&i), &clean).unwrap().bpa.b
+                < predict(&[i], &bad).unwrap().bpa.b
+        );
         assert_eq!(clean.training_status, "candidate");
         assert!(clean.calibration.is_none());
     }
